@@ -535,7 +535,16 @@ module.exports = function installAutopilot(ctx) {
     const { simpleParser } = require("mailparser");
     const client = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, logger: false,
       auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD } });
-    await client.connect();
+    /* The client is an event emitter. With nobody listening, an 'error' it emits
+       is thrown by Node and stops the whole server - which is what happened on
+       28 Nov 2026: the Gmail password was changed, the login was refused, the
+       socket was left open, and its timeout a few minutes later restarted the
+       booking server every seven minutes. So: always listen, and close the
+       connection when the login is refused. The refusal itself is still raised,
+       so the autopilot reports it as before. */
+    client.on("error", (e) => console.error("autopilot: mail connection:", (e && e.code) || "", (e && e.message) || e));
+    try { await client.connect(); }
+    catch (e) { try { client.close(); } catch (e2) { /* already closed */ } throw e; }
     const out = [];
     try {
       const lock = await client.getMailboxLock("INBOX", { readOnly: true });
