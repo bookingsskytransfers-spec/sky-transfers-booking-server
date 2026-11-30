@@ -1035,8 +1035,26 @@ app.post("/charter-enquiry", async (req, res) => {
     }
     b.ref = makeRef(b.date);
 
+    /* A trip the booking form could not price (30 Nov 2026) arrives here too,
+       marked enquiryType "quote": the same route to the office, worded as a
+       quote request and not as a charter. */
+    const quote = b.enquiryType === "quote";
     const row = (k, v) => `${k}: ${v === 0 || v ? v : "-"}`;
-    const text = [
+    const text = (quote ? [
+      row("Enquiry reference", b.ref),
+      row("Trip", b.occasion),
+      row("Date", b.date),
+      row("Pick-up time", b.time),
+      row("Passengers", b.pax),
+      row("Vehicle wanted", b.vehicle),
+      "",
+      row("Name", b.name),
+      row("Phone", b.phone),
+      row("Email", b.email),
+      "",
+      "Trip details:",
+      b.itinerary || "-",
+    ] : [
       row("Enquiry reference", b.ref),
       row("Occasion", b.occasion),
       row("Vehicle wanted", b.vehicle),
@@ -1050,7 +1068,7 @@ app.post("/charter-enquiry", async (req, res) => {
       "",
       "Itinerary / notes:",
       b.itinerary || "-",
-    ].join("\n");
+    ]).join("\n");
 
     /* To Sky Transfers, plain text, same key: value shape the dispatch
        automation already reads on booking requests. */
@@ -1058,8 +1076,9 @@ app.post("/charter-enquiry", async (req, res) => {
       from: `"Sky Transfers Website" <${process.env.GMAIL_USER}>`,
       to: BOOKINGS_EMAIL,
       replyTo: b.email || undefined,
-      subject: `NEW Charter enquiry: ${b.occasion || "charter"} ${b.date || ""} [${b.ref}]`,
-      text: `NEW CHARTER ENQUIRY — Sky Transfers website\n\n${text}`,
+      subject: quote ? `NEW Quote request: ${b.occasion || "trip"} ${b.date || ""} [${b.ref}]`
+                     : `NEW Charter enquiry: ${b.occasion || "charter"} ${b.date || ""} [${b.ref}]`,
+      text: quote ? `NEW QUOTE REQUEST — the website could not price this trip\n\n${text}` : `NEW CHARTER ENQUIRY — Sky Transfers website\n\n${text}`,
     });
 
     /* Acknowledgement only if they gave an address; the charter form does not
@@ -1078,6 +1097,18 @@ app.post("/charter-enquiry", async (req, res) => {
           `Dear ${b.name},\n\nThank you for getting in touch. We have your details and will contact you ` +
           `shortly to confirm the vehicles, the times and a fixed price.\n\n${text}\n\n` +
           `If anything is urgent, please call +61 481 437 772 at any time.\n\n` +
+          `Sky Transfers\nwww.skytransfers.com.au`,
+      });
+    } else if (b.email && quote) {
+      await mailer.sendMail({
+        from: `"Sky Transfers" <${process.env.GMAIL_USER}>`,
+        to: b.email,
+        replyTo: BOOKINGS_EMAIL,
+        subject: `Quote request received — Sky Transfers · ${b.ref}`,
+        text:
+          `${hi(b.name)},\n\nThanks — we have your trip and will come back with a fixed price, ` +
+          `usually within the hour.\n\n${text}\n\n` +
+          `Need it sooner? Call or text +61 481 437 772.\n\n` +
           `Sky Transfers\nwww.skytransfers.com.au`,
       });
     } else if (b.email) {
