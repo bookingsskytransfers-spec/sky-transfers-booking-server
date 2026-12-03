@@ -41,7 +41,7 @@ module.exports = function installAssist(ctx) {
 
   /* Seats and bags by vehicle, index-for-index with VEHICLES. The same figures
      as the booking form and fares.json; the server had no copy until now. */
-  const SEATS = [3, 4, 7, 3, 6, 10, 14, 18], BAGS = [2, 4, 6, 2, 6, 11, 15, 18];
+  const SEATS = [3, 4, 6, 3, 6, 10, 14, 18], BAGS = [2, 4, 5, 2, 6, 11, 15, 18];
   if (VEHICLES.length !== SEATS.length) throw new Error("the vehicle list changed - update SEATS and BAGS in assist-tools.js");
   const MAX_SEATS = Math.max.apply(null, SEATS);
 
