@@ -37,12 +37,57 @@ module.exports = function installP2P(ctx) {
      key and without the network. */
   const roads = ctx.roads || require("./route-distance")({});
 
+  /* Where the banded fares have no answer (5 Dec 2026, Aman: "point to point
+     pricing should be working from any suburb in south east queensland and
+     northern NSW and should calculate on KM price we have decided").
+     The bands only cover two listed suburbs up to 85 km apart, so a trip from
+     a suburb that is not on the list (Upper Mount Gravatt to Burleigh Heads),
+     one that touches the Sunshine Coast, Toowoomba or Byron, or one longer
+     than 85 km used to be turned away to a hand quote. Those now price from
+     the road-distance table in km-fare.js - the one airport transfers to
+     unlisted addresses already use - to its 300 km limit.
+     What does NOT change: two listed suburbs within the bands keep the banded
+     fare, an airport or the cruise terminal at either end is still an airport
+     transfer, and the 18-seater is still quoted by hand between suburbs. */
+  const { kmFare, MAX_KM: KM_MAX } = require("./km-fare");
+  const BY_DISTANCE = new Set(["outside_banded_area", "over_max_km"]);
+  const isListed = (s) => !!((SUBURBS && SUBURBS[s]) || (BM_SUBURB && BM_SUBURB[s]) || (LD_SUBURB && LD_SUBURB[s]));
+  /* Where we drive: south-east Queensland and northern NSW, roughly Hervey Bay
+     down to Yamba and west to Dalby. MUST match GP_AREA in index.html, which
+     keeps the address suggestions to the same box. */
+  const AREA = { south: -30.0, west: 150.5, north: -25.0, east: 153.75 };
+  const num = (v) => (v === "" || v == null || typeof v === "boolean" || !Number.isFinite(+v) ? null : +v);
+  /* Everything about a distance-priced trip that can be refused for nothing.
+     A place that is not on our list must come with the coordinates of the
+     address Google resolved - a bare name we do not know could be anywhere -
+     and any coordinates given must be inside the area we drive. */
+  function distanceProblem(from, to) {
+    for (const p of [from, to]) {
+      const lat = num(p.lat), lng = num(p.lng);
+      if (lat == null || lng == null) { if (!isListed(p.suburb)) return "need_address"; continue; }
+      if (lat < AREA.south || lat > AREA.north || lng < AREA.west || lng > AREA.east) return "outside_service_area";
+    }
+    return null;
+  }
+  /* The banded fare where there is one, otherwise the distance table. */
+  function fareOf(from, to, km, vehicle, same) {
+    const q = fares.quote({ pickupSuburb: from.suburb, dropoffSuburb: to.suburb, km, vehicle, sameSuburb: same });
+    if (q.fare != null || !BY_DISTANCE.has(q.reason)) return q;
+    const d = Number(km);
+    if (!Number.isFinite(d) || d <= 0) return { fare: null, reason: "no_distance" };
+    if (d > KM_MAX) return { fare: null, reason: "over_max_km" };
+    const f = kmFare(d, VEHICLES.indexOf((VEHICLE_ALIASES && VEHICLE_ALIASES[vehicle]) || vehicle));
+    return f == null ? { fare: null, reason: "over_max_km" } : { fare: f, reason: null, byDistance: true, km: d };
+  }
+
   /* Why a quote could not be given, in words a customer should see. Anything
      not listed here falls back to the generic line: these strings end up in
      front of people, so a reason we did not anticipate must not leak out. */
   const SPOKEN = {
     over_max_km: "That trip is longer than we price online — send it to us and we will quote it, usually within the hour.",
     outside_banded_area: "One of those addresses is outside the area we price online. Send us the details and we will quote it by hand.",
+    outside_service_area: "One of those addresses is outside south-east Queensland and northern New South Wales, where we price online. Send us the details and we will quote it by hand.",
+    need_address: "Please choose the address from the suggestions so we can measure the trip.",
     airport_leg_use_computeFare: "That is an airport transfer — please use the airport booking form, which has a fixed published fare.",
     vehicle_quoted_by_hand: "The 18-seater is priced for each job. Send us the details and we will come back with a fixed quote.",
     same_place: "The pick-up and drop-off look like the same place.",
@@ -84,10 +129,19 @@ module.exports = function installP2P(ctx) {
      18-seater stays in the list as null so the page's grid lines up. */
   const priceable = VEHICLES.filter((v) => !QUOTE_ONLY.has(v));
 
-  /* Distance for a pair, as the page or a booking describes it. */
+  /* Distance for a pair, as the page or a booking describes it. A suburb
+     picked from the form's list arrives as "<suburb>, QLD, Australia"; the
+     Byron suburbs are in New South Wales, and now that they can be priced
+     between suburbs Google is told so rather than left to guess. */
+  const NSW_ZONES = new Set(["BYR"]);
+  const named = (p) => {
+    const plain = !p.address || flatAddr(p.address) === flatAddr(p.suburb + ", QLD, Australia");
+    if (plain && LD_SUBURB && NSW_ZONES.has(LD_SUBURB[p.suburb])) return p.suburb + " NSW, Australia";
+    return p.address || p.suburb + ", QLD, Australia";
+  };
   const roadFor = (from, to) => roads.distance(
-    from.lat != null && from.lng != null ? { lat: from.lat, lng: from.lng } : { address: from.address || from.suburb + ", QLD, Australia" },
-    to.lat != null && to.lng != null ? { lat: to.lat, lng: to.lng } : { address: to.address || to.suburb + ", QLD, Australia" });
+    from.lat != null && from.lng != null ? { lat: from.lat, lng: from.lng } : { address: named(from) },
+    to.lat != null && to.lng != null ? { lat: to.lat, lng: to.lng } : { address: named(to) });
 
   app.post("/p2p-quote", async (req, res) => {
     try {
@@ -109,7 +163,10 @@ module.exports = function installP2P(ctx) {
       const same = from.suburb === to.suburb && apart(from, to);
       const dry = fares.quote({ pickupSuburb: from.suburb, dropoffSuburb: to.suburb, km: 1, vehicle: vehicle || "Sedan", sameSuburb: same });
       if (dry.fare == null && dry.reason !== "no_distance") {
-        return res.status(422).json({ error: SPOKEN[dry.reason] || FALLBACK, reason: dry.reason });
+        /* no banded fare for these two places: the distance table, if the
+           trip is one we can measure and is inside the area we drive */
+        const why = BY_DISTANCE.has(dry.reason) ? distanceProblem(from, to) : dry.reason;
+        if (why) return res.status(422).json({ error: SPOKEN[why] || FALLBACK, reason: why });
       }
 
       const road = await roadFor(from, to);
@@ -123,21 +180,25 @@ module.exports = function installP2P(ctx) {
         return res.status(503).json({ error: NO_DISTANCE, reason: road.reason });
       }
 
-      const priced = (v) => fares.quote({ pickupSuburb: from.suburb, dropoffSuburb: to.suburb, km: road.km, vehicle: v, sameSuburb: same });
+      const priced = (v) => fareOf(from, to, road.km, v, same);
+      const BANDED = "Per vehicle, one way, GST and road tolls included. The same fare at any hour.";
+      const DISTANCE = "Per vehicle, one way, GST and road tolls included. Priced on the road distance - the same fare at any hour.";
 
       /* No vehicle: the whole ladder at once, for the page's vehicle grid. */
       if (!vehicle) {
-        const all = VEHICLES.map((v) => (QUOTE_ONLY.has(v) ? null : priced(v).fare));
+        const each = VEHICLES.map((v) => (QUOTE_ONLY.has(v) ? null : priced(v)));
+        const all = each.map((q) => (q ? q.fare : null));
         if (all.every((f) => f == null)) {
           const why = priced(priceable[0]).reason;
           return res.status(422).json({ error: SPOKEN[why] || FALLBACK, reason: why, km: road.km });
         }
-        return res.json({
+        const byDistance = each.some((q) => q && q.byDistance);
+        return res.json(Object.assign({
           km: road.km, minutes: road.minutes, pickup: from.suburb, dropoff: to.suburb,
           fares: all,
           vehicles: VEHICLES.slice(),
-          basis: "Per vehicle, one way, GST and road tolls included. The same fare at any hour.",
-        });
+          basis: byDistance ? DISTANCE : BANDED,
+        }, byDistance ? { pricedOn: "distance" } : {}));
       }
 
       const q = priced(vehicle);
@@ -145,7 +206,7 @@ module.exports = function installP2P(ctx) {
         return res.status(422).json({ error: SPOKEN[q.reason] || FALLBACK, reason: q.reason, km: road.km });
       }
 
-      res.json({
+      res.json(Object.assign({
         fare: q.fare,
         km: road.km,
         minutes: road.minutes,
@@ -155,8 +216,8 @@ module.exports = function installP2P(ctx) {
         /* The same 10% the airport form gives, applied by the caller that
            builds the booking - published here so the page can show it. */
         returnTotal: Math.round(q.fare * 2 * 0.9),
-        basis: "Per vehicle, one way, GST and road tolls included. The same fare at any hour.",
-      });
+        basis: q.byDistance ? DISTANCE : BANDED,
+      }, q.byDistance ? { pricedOn: "distance" } : {}));
     } catch (err) {
       console.error("p2p quote:", err);
       res.status(500).json({ error: FALLBACK });
@@ -175,13 +236,17 @@ module.exports = function installP2P(ctx) {
     if (!from.suburb || !to.suburb) return null;
     const same = from.suburb === to.suburb && apart(from, to);
     const dry = fares.quote({ pickupSuburb: from.suburb, dropoffSuburb: to.suburb, km: 1, vehicle: b.vehicle, sameSuburb: same });
-    if (dry.fare == null && dry.reason !== "no_distance") return null;
+    if (dry.fare == null && dry.reason !== "no_distance" && (!BY_DISTANCE.has(dry.reason) || distanceProblem(from, to))) return null;
     const road = await roadFor(from, to);
     if (road.km == null) {
       console.error("p2p fare: no distance (" + road.reason + ") for " + from.suburb + " -> " + to.suburb);
       return null;
     }
-    return fares.quote({ pickupSuburb: from.suburb, dropoffSuburb: to.suburb, km: road.km, vehicle: b.vehicle, sameSuburb: same }).fare;
+    const q = fareOf(from, to, road.km, b.vehicle, same);
+    /* Left on the booking, as km-routes.js does, so the office email says
+       this one was priced by distance and over how many kilometres. */
+    if (q.fare != null && q.byDistance) b.kmRoad = Math.round(road.km);
+    return q.fare;
   }
 
   /* ---- self-test ---------------------------------------------------------

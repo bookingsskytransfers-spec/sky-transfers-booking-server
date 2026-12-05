@@ -30,7 +30,8 @@ module.exports = function installQuoteMisses({ app, pool, requireAdmin }) {
   /* In words, for the admin page. Anything not listed shows its code. */
   const LABEL = {
     outside_banded_area: "Outside the area priced online (Sunshine Coast, Toowoomba, Byron and northern NSW, or a suburb not on the list)",
-    over_max_km: "Longer than the online limit",
+    outside_service_area: "An address outside south-east Queensland and northern NSW",
+    over_max_km: "Longer than the online limit (300 km)",
     same_place: "The same place at both ends",
     airport_leg_use_computeFare: "An airport or the cruise terminal at one end, sent as a non-airport trip",
     vehicle_quoted_by_hand: "The 18-seater, which is quoted by hand",
