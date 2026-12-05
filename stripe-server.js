@@ -862,7 +862,7 @@ function bookingSummary(b, fare, seats, trailer, ret) {
       ...hourlyLines,
       /* Only on a distance-priced booking, so every other booking's text is
          unchanged for the dispatch automation that reads it. */
-      ...(b.kmRoad ? [`Priced by distance: ${b.kmRoad} km by road (no zone fare for this address)`] : []),
+      ...(b.kmRoad ? [`Priced by distance: ${b.kmRoad} km by road (${[OOL, BNE, CRUISE].includes(b.pickup) || [OOL, BNE, CRUISE].includes(b.dropoff) ? "no zone fare for this address" : "point to point"})`] : []),
       `Vehicle: ${b.vehicle}`,
       hrs ? `Fare: $${fare} for ${hrs} hours ($${Math.round(fare / hrs)}/h)` : `Fare: $${fare} one-way`,
       ...stopFareLines,

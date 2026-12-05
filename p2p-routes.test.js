@@ -168,13 +168,15 @@ const SP = { lat: -27.9990, lng: 153.4290, suburb: "Surfers Paradise" };
     [{ pickup: GC, dropoff: { ...SP, suburb: CRUISE }, vehicle: "Sedan" }, "the cruise terminal"],
     [{ pickup: GC, dropoff: SP, vehicle: "Mercedes Sprinter 18-Seater" }, "the 18-seater"],
     [{ pickup: GC, dropoff: SP, vehicle: "Hovercraft" }, "a vehicle that does not exist"],
-    [{ pickup: { ...GC, suburb: "Noosa Heads" }, dropoff: SP, vehicle: "Sedan" }, "a long-haul region"],
-    [{ pickup: { ...GC, suburb: "Nowhereville" }, dropoff: SP, vehicle: "Sedan" }, "an unknown suburb"],
+    [{ pickup: { suburb: "Nowhereville", address: "1 High St, Nowhereville QLD" }, dropoff: SP, vehicle: "Sedan" }, "a suburb we do not list, sent without coordinates"],
+    [{ pickup: { lat: -33.8688, lng: 151.2093, suburb: "Sydney" }, dropoff: SP, vehicle: "Sedan" }, "an address outside the area we drive"],
+    [{ pickup: GC, dropoff: { lat: -19.2590, lng: 146.8169, suburb: "Noosa Heads" }, vehicle: "Sedan" }, "a listed long-haul name with coordinates far outside the area"],
+    [{ pickup: { ...GC, suburb: OOL }, dropoff: { lat: -27.5440, lng: 153.0790, suburb: "Upper Mount Gravatt" }, vehicle: "Sedan" }, "an airport to a suburb we do not list (that is the airport form's job)"],
+    [{ pickup: { lat: -27.5440, lng: 153.0790, suburb: "Upper Mount Gravatt" }, dropoff: SP, vehicle: "Mercedes Sprinter 18-Seater" }, "the 18-seater from a suburb we do not list"],
     [{ pickup: GC, dropoff: { ...GC }, vehicle: "Sedan" }, "the same place at both ends"],
     [{ pickup: { suburb: "Broadbeach" }, dropoff: { suburb: "Broadbeach" }, vehicle: "Sedan" }, "the same suburb picked twice with no address"],
     [{ pickup: { suburb: "Broadbeach", address: "1 Surf Pde, Broadbeach QLD" }, dropoff: { suburb: "Broadbeach", address: "Broadbeach, QLD, Australia" }, vehicle: "Sedan" }, "the same suburb with only one street address"],
     [{ pickup: { suburb: "Broadbeach", address: "1 Surf Pde, Broadbeach QLD" }, dropoff: { suburb: "Broadbeach", address: "1 surf pde,  broadbeach qld" }, vehicle: "Sedan" }, "the same street address typed twice"],
-    [{ pickup: { ...GC, suburb: "Noosa Heads" }, dropoff: { ...SP, suburb: "Noosa Heads" }, vehicle: "Sedan" }, "two addresses in one long-haul suburb"],
     [{ pickup: { ...GC, suburb: OOL }, dropoff: { ...SP, suburb: OOL }, vehicle: "Sedan" }, "the same airport both ends"],
   ]) {
     const roads = stubRoads({ km: 4.2, minutes: 8 });
@@ -241,11 +243,103 @@ const SP = { lat: -27.9990, lng: 153.4290, suburb: "Surfers Paradise" };
 
   section("a distance past the ladder");
   {
-    const { app } = mount(stubRoads({ km: 120, minutes: 90 }), true);
+    const { app } = mount(stubRoads({ km: 300.1, minutes: 210 }), true);
     const r = await call(app, "POST /p2p-quote", { pickup: GC, dropoff: SP, vehicle: "Sedan" });
-    eq(r.code, 422, "a 120 km trip is refused");
+    eq(r.code, 422, "a trip over 300 km is refused");
     ok(/longer than we price online/.test(r.body.error), "and says so in words");
     eq(r.body.reason, "over_max_km", "with the reason for us");
+    eq(r.body.km, 300.1, "and the distance, for the quote record");
+    const all = await call(app, "POST /p2p-quote", { pickup: GC, dropoff: SP });
+    eq(all.code, 422, "and refused for the whole grid too");
+  }
+
+  /* 5 Dec 2026 (Aman): point to point from any suburb in south-east Queensland
+     and northern NSW, on the distance price. Where the banded fares have no
+     answer the trip prices from km-fare.js instead of being turned away. */
+  section("no banded fare: the road-distance table (5 Dec 2026)");
+  {
+    const { KM_RATES } = require("./km-fare.js");
+    const UMG = { lat: -27.5440, lng: 153.0790, suburb: "Upper Mount Gravatt", address: "16 Abbeville St, Upper Mount Gravatt QLD 4122, Australia" };
+    const BH = { lat: -28.0890, lng: 153.4520, suburb: "Burleigh Heads", address: "26 James St, Burleigh Heads QLD 4220, Australia" };
+    ok(!SUBURBS[UMG.suburb] && !BM_SUBURB[UMG.suburb] && !LD_SUBURB[UMG.suburb], "Upper Mount Gravatt really is not on the suburb list");
+    ok(!!SUBURBS[BH.suburb], "and Burleigh Heads is");
+
+    let roads = stubRoads({ km: 72.4, minutes: 55 });
+    let m = mount(roads, true);
+    let r = await call(m.app, "POST /p2p-quote", { pickup: UMG, dropoff: BH });
+    eq(r.code, 200, "the trip that was turned away (Upper Mount Gravatt to Burleigh Heads) is priced");
+    eq(JSON.stringify(r.body.fares), JSON.stringify(KM_RATES[7].slice(0, 7).concat([null])), "from the 70-80 km row of the distance table, the 18-seater still by hand");
+    eq(r.body.fares[0], 230, "Sedan $230");
+    eq(r.body.pricedOn, "distance", "and says it was priced on distance");
+    ok(/road distance/.test(r.body.basis) && /any hour/.test(r.body.basis), "with a basis line that says so, still no surge");
+    eq(roads.calls, 1, "for one distance lookup");
+    r = await call(m.app, "POST /p2p-quote", { pickup: UMG, dropoff: BH, vehicle: "People Mover" });
+    eq(r.body.fare, 260, "a single vehicle asks the same table (People Mover $260)");
+    eq(r.body.returnTotal, 468, "and the return total is the usual 10% off the pair");
+    eq(r.body.pricedOn, "distance", "marked the same way");
+    const bk = { vehicle: "Sedan", p2p: { pickup: UMG, dropoff: BH } };
+    eq(await m.api.fareFor(bk), 230, "checkout and booking requests recompute the same $230");
+    eq(bk.kmRoad, 72, "and leave the distance on the booking for the office email");
+    eq(await m.api.fareFor({ vehicle: "Mercedes Sprinter 18-Seater", p2p: bk.p2p }), null, "the 18-seater is not bookable this way");
+    eq(await m.api.fareFor({ vehicle: "Sedan", p2p: { pickup: { suburb: "Upper Mount Gravatt", address: UMG.address }, dropoff: BH } }), null, "an unlisted suburb without coordinates is not bookable");
+    eq(await m.api.fareFor({ vehicle: "Sedan", p2p: { pickup: { ...UMG, lat: -33.87, lng: 151.21 }, dropoff: BH } }), null, "nor are coordinates outside the area");
+
+    m = mount(stubRoads({ km: 68.3, minutes: 52 }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: { lat: -28.0330, lng: 153.4300, suburb: "Broadbeach" }, dropoff: UMG, vehicle: "Sedan" });
+    eq(r.body.fare, 210, "the way back (68.3 km) is the 60-70 km row, $210");
+
+    /* a listed pair inside the bands is untouched */
+    m = mount(stubRoads({ km: 72.4, minutes: 55 }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: { suburb: "Mount Gravatt", address: "Mount Gravatt, QLD, Australia" }, dropoff: BH });
+    eq(r.body.fares[0], 225, "Mount Gravatt (listed) to Burleigh Heads keeps the banded $225");
+    ok(!("pricedOn" in r.body), "and is not marked as distance-priced");
+    const listedBk = { vehicle: "Sedan", p2p: { pickup: { suburb: "Mount Gravatt", address: "Mount Gravatt, QLD, Australia" }, dropoff: BH } };
+    eq(await m.api.fareFor(listedBk), 225, "nor at checkout");
+    ok(!("kmRoad" in listedBk), "and carries no distance note");
+
+    /* two listed suburbs further apart than the bands reach */
+    m = mount(stubRoads({ km: 120, minutes: 90 }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: { suburb: "Southport" }, dropoff: { suburb: "Caboolture" }, vehicle: "Sedan" });
+    eq(r.code, 200, "two listed suburbs 120 km apart are priced");
+    eq(r.body.fare, 320, "from the 120-130 km row, $320");
+
+    /* the long-haul regions, by name alone */
+    const seen = [];
+    roads = { enabled: true, distance: async (a, b) => { seen.push([a, b]); return { km: 141.2, minutes: 105 }; } };
+    m = mount(roads, true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: { suburb: "Noosa Heads", address: "Noosa Heads, QLD, Australia" }, dropoff: { suburb: "Brisbane CBD", address: "Brisbane CBD, QLD, Australia" } });
+    eq(r.code, 200, "Noosa Heads to Brisbane CBD is priced");
+    eq(r.body.fares[0], 370, "141.2 km is the 140-150 km row, $370");
+    eq(seen[0][0].address, "Noosa Heads, QLD, Australia", "measured from the name the form sends");
+    r = await call(m.app, "POST /p2p-quote", { pickup: { suburb: "Byron Bay", address: "Byron Bay, QLD, Australia" }, dropoff: { suburb: "Surfers Paradise" } });
+    eq(r.code, 200, "Byron Bay to Surfers Paradise is priced");
+    eq(seen[1][0].address, "Byron Bay NSW, Australia", "and Google is told Byron Bay is in New South Wales");
+    r = await call(m.app, "POST /p2p-quote", { pickup: { suburb: "Byron Bay", address: "12 Jonson St, Byron Bay NSW 2481" }, dropoff: { suburb: "Surfers Paradise" } });
+    eq(seen[2][0].address, "12 Jonson St, Byron Bay NSW 2481", "a street address is passed as it is");
+
+    /* two addresses in one suburb we do not list */
+    m = mount(stubRoads({ km: 2.1, minutes: 6 }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: UMG, dropoff: { ...UMG, lat: -27.5600, lng: 153.0850, address: "2049 Logan Rd, Upper Mount Gravatt QLD 4122, Australia" }, vehicle: "Sedan" });
+    eq(r.body.fare, 85, "two addresses in Upper Mount Gravatt are the first row, $85");
+
+    /* the limit */
+    m = mount(stubRoads({ km: 300, minutes: 200 }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: UMG, dropoff: { lat: -25.5, lng: 152.7, suburb: "Maryborough" }, vehicle: "Sedan" });
+    eq(r.body.fare, 745, "exactly 300 km is still the last row, $745");
+    m = mount(stubRoads({ km: 300.1, minutes: 200 }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: UMG, dropoff: { lat: -25.5, lng: 152.7, suburb: "Maryborough" } });
+    eq(r.code, 422, "300.1 km is not priced");
+    eq(r.body.reason, "over_max_km", "and says it is too long");
+
+    /* Australia Zoo from further out than its flat fare reaches */
+    m = mount(stubRoads({ km: 105, minutes: 80 }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: { suburb: "Springwood" }, dropoff: { suburb: "Beerwah" }, vehicle: "Sedan" });
+    eq(r.body.fare, 280, "Springwood to the zoo at 105 km is the 100-110 km row, $280 (above the $235 flat fare, never below)");
+
+    /* a wrong answer from the road measure is never a price */
+    m = mount(stubRoads({ km: null, reason: "timeout" }), true);
+    r = await call(m.app, "POST /p2p-quote", { pickup: UMG, dropoff: BH });
+    eq(r.code, 503, "no distance is still no price");
   }
 
   section("the self-test");
