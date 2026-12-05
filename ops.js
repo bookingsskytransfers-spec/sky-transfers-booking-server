@@ -491,6 +491,40 @@ module.exports = function installOps(ctx) {
   }
   const linkFor = (d) => SITE + "/driver.html#t=" + driverToken(d);
 
+  /* Where the money is on a job that is billed on account (5 Dec 2026, Aman:
+     "it should say if its not invoiced/invoiced/paid same as website bookings
+     when it shows paid or not paid"). Office board only - the driver's page
+     and the other readers of boardFor never see it. An account job or agent
+     booking is "paid" when the invoice it is on is paid (or the agent paid
+     that booking by card), "invoiced" while that invoice is open, and
+     otherwise "not_invoiced". A job typed with no account name can never go
+     on an invoice, so it gets no label. The invoice tables belong to
+     billing.js: if they cannot be read the board simply shows no label. */
+  async function billStates(legs) {
+    const refs = [...new Set(legs.filter((l) => l.source === "account" || l.source === "agent").map((l) => l.ref))];
+    if (!refs.length) return legs;
+    try {
+      const inv = (await pool.query(
+        `SELECT l.ref, i.number, i.status FROM ops_invoice_lines l JOIN ops_invoices i ON i.id = l.invoice_id
+          WHERE i.status <> 'void' AND l.ref IN (${inList(refs.length)}) ORDER BY i.id`, refs)).rows;
+      const card = (await pool.query(
+        `SELECT ref FROM agent_bookings WHERE card_paid_at IS NOT NULL AND ref IN (${inList(refs.length)})`, refs)
+        .catch(() => ({ rows: [] }))).rows;
+      const named = (await pool.query(`SELECT ref, account FROM ops_jobs WHERE ref IN (${inList(refs.length)})`, refs)).rows;
+      const onInvoice = new Map(inv.map((r) => [r.ref, r]));
+      const byCard = new Set(card.map((r) => r.ref));
+      const noAccount = new Set(named.filter((r) => !String(r.account || "").trim()).map((r) => r.ref));
+      for (const l of legs) {
+        if (l.source !== "account" && l.source !== "agent") continue;
+        const i = onInvoice.get(l.ref);
+        if (i) { l.billState = i.status === "paid" ? "paid" : "invoiced"; l.invoiceNumber = i.number || null; }
+        else if (byCard.has(l.ref)) { l.billState = "paid"; l.paidByCard = true; }
+        else if (!(l.source === "account" && noAccount.has(l.ref))) l.billState = "not_invoiced";
+      }
+    } catch (e) { console.error("ops bill states:", e.message); }
+    return legs;
+  }
+
   /* ---- office: the board ---------------------------------------------------- */
   app.get("/ops/jobs", requireAdmin, async (req, res) => {
     try {
@@ -499,6 +533,7 @@ module.exports = function installOps(ctx) {
       if (to < from) to = from;
       if (to > addDays(from, 31)) to = addDays(from, 31);
       const b = await boardFor(from, to);
+      await billStates(b.legs);
       res.json({ from, to, today: bneToday(0), jobs: b.legs, drivers: b.drivers, vehicles: b.vehicles, vehicleClasses: FLEET_CLASSES });
     } catch (err) {
       console.error("ops jobs:", err);
