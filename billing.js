@@ -154,6 +154,23 @@ module.exports = function installBilling(ctx) {
       CREATE INDEX IF NOT EXISTS ops_invoice_payments_inv ON ops_invoice_payments (invoice_id);
       ALTER TABLE ops_invoices ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMPTZ;
       ALTER TABLE ops_invoices ADD COLUMN IF NOT EXISTS reminded_count INTEGER DEFAULT 0;
+      -- Names on jobs that are not accounts (10 Dec 2026). One taken off the
+      -- Invoices list is kept here. A name whose jobs were moved to the real
+      -- account is kept with the jobs that moved, so the move can be undone.
+      CREATE TABLE IF NOT EXISTS ops_account_hidden (
+        name_key   TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        hidden_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE IF NOT EXISTS ops_account_merges (
+        id         SERIAL PRIMARY KEY,
+        from_name  TEXT NOT NULL,
+        into_id    INTEGER NOT NULL,
+        into_name  TEXT NOT NULL,
+        refs       TEXT NOT NULL,
+        merged_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        undone_at  TIMESTAMPTZ
+      );
     `);
     /* agent-portal.js owns agent_bookings and adds this too; added here as
        well so the invoice query never depends on which module set up first */
@@ -618,7 +635,7 @@ module.exports = function installBilling(ctx) {
       const accounts = (await pool.query(`SELECT * FROM ops_accounts ORDER BY active DESC, name`)).rows;
       const agents = (await pool.query(`SELECT code, name, email, active FROM agents ORDER BY active DESC, name`)).rows;
       const jobs = (await pool.query(
-        `SELECT ref, account, price_cents FROM ops_jobs WHERE status <> 'cancelled' AND pickup_date <= $1`, [t])).rows;
+        `SELECT ref, account, price_cents, created_at FROM ops_jobs WHERE status <> 'cancelled' AND pickup_date <= $1`, [t])).rows;
       const ajobs = (await pool.query(
         `SELECT ref, agent_code, total_cents FROM agent_bookings WHERE status <> 'cancelled' AND pickup_date <= $1`, [t])).rows;
       const invs = (await pool.query(
@@ -630,8 +647,10 @@ module.exports = function installBilling(ctx) {
       const unbilled = (list, keyOf, centsOf) => {
         const m = new Map();
         for (const j of list) if (!billed.has(j.ref)) {
-          const k = keyOf(j); const v = m.get(k) || { count: 0, cents: 0 };
+          const k = keyOf(j); const v = m.get(k) || { count: 0, cents: 0, newest: 0 };
           v.count++; v.cents += centsOf(j) || 0; m.set(k, v);
+          const made = j.created_at ? new Date(j.created_at).getTime() : 0;
+          if (made > v.newest) v.newest = made;
         }
         return m;
       };
@@ -655,15 +674,124 @@ module.exports = function installBilling(ctx) {
       }));
       /* Names typed on account jobs that have no account set up yet - so a
          month of Krishiv work cannot sit unbilled just because of spelling. */
-      const unknown = [];
+      /* A name the office has taken off the list (10 Dec 2026) stays off it,
+         unless a job is entered under that name afterwards. */
+      const hidden = new Map((await pool.query(`SELECT name_key, hidden_at FROM ops_account_hidden`)).rows
+        .map((h) => [h.name_key, new Date(h.hidden_at).getTime()]));
+      const unknown = [], removed = [];
       for (const [k, v] of ub) if (k && !known.has(k)) {
         const name = (jobs.find((j) => String(j.account || "").toLowerCase() === k) || {}).account;
-        unknown.push({ name, unbilledCount: v.count, unbilled: v.cents / 100 });
+        const row = { name, unbilledCount: v.count, unbilled: v.cents / 100 };
+        if (hidden.has(k) && !(v.newest > hidden.get(k))) removed.push(row); else unknown.push(row);
       }
-      res.json({ today: t, parties: out, unknown, bankDetailsSet: !!BANK, cardLinks: !!stripe });
+      res.json({ today: t, parties: out, unknown, removed, bankDetailsSet: !!BANK, cardLinks: !!stripe });
     } catch (err) {
       console.error("billing overview:", err);
       res.status(500).json({ error: "Could not load accounts." });
+    }
+  });
+
+  /* Names on jobs that are not accounts (10 Dec 2026). Most come from Google
+     Calendar titles: a passenger read as a company, or a real account spelt
+     another way. Until now the only button was "Set up", so the list could
+     only grow. Two things can be done with one:
+       hide   take it off the list. No job is changed.
+       merge  it is a real account spelt differently: every job under the name
+              is moved to that account, and can be moved back (unmerge) while
+              it has not been invoiced. */
+  const nameKey = (v) => txt(v, 120).toLowerCase();
+  const isAccountName = async (k) => (await pool.query(`SELECT id FROM ops_accounts WHERE lower(name) = $1`, [k])).rows.length > 0;
+
+  app.post("/ops/account/unknown/hide", requireAdmin, async (req, res) => {
+    try {
+      const sent = Array.isArray((req.body || {}).names) ? req.body.names : [];
+      const seen = new Map();
+      for (const n of sent) { const k = nameKey(n); if (k && !seen.has(k)) seen.set(k, txt(n, 120)); }
+      const names = [...seen.entries()].slice(0, 500);
+      if (!names.length) return res.status(400).json({ error: "Tick at least one name first." });
+      const done = [];
+      for (const [k, n] of names) {
+        /* a set-up account is switched off with Inactive, not from here */
+        if (await isAccountName(k)) continue;
+        await pool.query(`DELETE FROM ops_account_hidden WHERE name_key = $1`, [k]);
+        await pool.query(`INSERT INTO ops_account_hidden (name_key, name) VALUES ($1, $2)`, [k, n]);
+        done.push(n);
+      }
+      if (!done.length) return res.status(409).json({ error: "That is a set-up account. Use Edit and set it to Inactive instead." });
+      console.log("account names taken off the list:", done.length);
+      res.json({ ok: true, count: done.length, name: done.join(", "),
+        changes: [`${done.length} name${done.length === 1 ? "" : "s"} taken off the accounts list`] });
+    } catch (err) {
+      console.error("account name hide:", err);
+      res.status(500).json({ error: "Could not take that off the list." });
+    }
+  });
+
+  app.post("/ops/account/unknown/show", requireAdmin, async (req, res) => {
+    try {
+      const name = txt((req.body || {}).name, 120);
+      if (!name) return res.status(400).json({ error: "Which name?" });
+      await pool.query(`DELETE FROM ops_account_hidden WHERE name_key = $1`, [name.toLowerCase()]);
+      res.json({ ok: true, name });
+    } catch (err) {
+      console.error("account name show:", err);
+      res.status(500).json({ error: "Could not put that back." });
+    }
+  });
+
+  app.post("/ops/account/unknown/merge", requireAdmin, async (req, res) => {
+    try {
+      const b = req.body || {}, k = nameKey(b.name);
+      let from = txt(b.name, 120);
+      if (!from) return res.status(400).json({ error: "Which name?" });
+      const a = await getAccount(int(b.into, 1, 1e9, 0));
+      if (!a) return res.status(404).json({ error: "Pick the account these jobs belong to." });
+      if (await isAccountName(k)) return res.status(409).json({ error: `${from} is a set-up account, so its jobs can't be moved from here.` });
+      const jobs = (await pool.query(`SELECT ref, account, updated_at FROM ops_jobs WHERE lower(account) = $1 ORDER BY ref`, [k])).rows;
+      if (!jobs.length) return res.status(404).json({ error: `No jobs are under ${from} any more.` });
+      /* the name as it is written on the jobs, not as it was sent */
+      from = jobs[0].account;
+      /* marked as changed by the office, so a calendar re-read does not write the old name back */
+      await pool.query(`UPDATE ops_jobs SET account = $1, updated_at = now() WHERE lower(account) = $2`, [a.name, k]);
+      const m = await pool.query(
+        `INSERT INTO ops_account_merges (from_name, into_id, into_name, refs) VALUES ($1, $2, $3, $4) RETURNING id`,
+        [from, a.id, a.name, JSON.stringify(jobs.map((j) => [j.ref, j.updated_at == null ? 1 : 0, j.account]))]);
+      await pool.query(`DELETE FROM ops_account_hidden WHERE name_key = $1`, [k]);
+      console.log("account name merged:", from, "->", a.name, jobs.length, "jobs");
+      res.json({ ok: true, moved: jobs.length, name: from, into: a.name, mergeId: m.rows[0].id,
+        changes: [`${jobs.length} job${jobs.length === 1 ? "" : "s"} moved from ${from} to ${a.name}`] });
+    } catch (err) {
+      console.error("account name merge:", err);
+      res.status(500).json({ error: "Could not move those jobs." });
+    }
+  });
+
+  app.post("/ops/account/unknown/unmerge", requireAdmin, async (req, res) => {
+    try {
+      const id = int((req.body || {}).mergeId, 1, 1e9, 0);
+      const m = (await pool.query(`SELECT * FROM ops_account_merges WHERE id = $1`, [id])).rows[0];
+      if (!m) return res.status(404).json({ error: "That move isn't on record." });
+      if (m.undone_at) return res.status(409).json({ error: "That move has already been undone." });
+      let refs = []; try { refs = JSON.parse(m.refs); } catch (e) { refs = []; }
+      const billed = await billedRefs();
+      let back = 0, kept = 0;
+      for (const [ref, untouched, was] of refs) {
+        const old = was || m.from_name;
+        /* on an invoice since, or given another account since: it stays where it is */
+        if (billed.has(ref)) { kept++; continue; }
+        const now = (await pool.query(`SELECT account FROM ops_jobs WHERE ref = $1`, [ref])).rows[0];
+        if (!now || String(now.account || "").toLowerCase() !== m.into_name.toLowerCase()) { kept++; continue; }
+        if (untouched) await pool.query(`UPDATE ops_jobs SET account = $1, updated_at = NULL WHERE ref = $2`, [old, ref]);
+        else await pool.query(`UPDATE ops_jobs SET account = $1 WHERE ref = $2`, [old, ref]);
+        back++;
+      }
+      await pool.query(`UPDATE ops_account_merges SET undone_at = now() WHERE id = $1`, [id]);
+      console.log("account name merge undone:", m.from_name, back, "back,", kept, "kept");
+      res.json({ ok: true, back, kept, name: m.from_name, into: m.into_name,
+        changes: [`${back} job${back === 1 ? "" : "s"} put back under ${m.from_name}` + (kept ? `, ${kept} left with ${m.into_name}` : "")] });
+    } catch (err) {
+      console.error("account name unmerge:", err);
+      res.status(500).json({ error: "Could not undo that move." });
     }
   });
 
