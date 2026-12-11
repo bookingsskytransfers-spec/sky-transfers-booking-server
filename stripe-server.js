@@ -114,10 +114,10 @@ app.get("/", (req, res) => {
 
 // ---- Official rates (AUD, one-way, GST incl.) — keep in sync with the widget ----
 const SUBURBS = {"Advancetown":["H","H"],"Arundel":["N1","N1"],"Ashmore":["C2","C2"],"Austinville":["H","H"],"Beechmont":["H","H"],"Benowa":["C2","C2"],"Biggera Waters":["N1","N1"],"Bilinga":["S1","S1"],"Bonogin":["C1","C1"],"Broadbeach":["C1","C1"],"Broadbeach Waters":["C1","C1"],"Bundall":["C2","C2"],"Burleigh Heads":["S3","S3"],"Burleigh Waters":["S3","S3"],"Carrara":["C2","C2"],"Clagiraba":["H","H"],"Clear Island Waters":["C1","C1"],"Coolangatta":["S1","S1"],"Coombabah":["N2","N1"],"Coomera":["N4","N3"],"Currumbin":["S1","S1"],"Currumbin Valley":["S2","S2"],"Currumbin Waters":["S1","S1"],"Elanora":["S2","S2"],"Gaven":["N3","N2"],"Gilston":["C2","C2"],"Guanaba":["H","H"],"Helensvale":["N3","N2"],"Highland Park":["C2","C2"],"Hollywell":["N2","N1"],"Hope Island":["N3","N2"],"Jacobs Well":["N5","N3"],"Kingsholme":["N5","N3"],"Kirra":["S1","S1"],"Labrador":["N1","N1"],"Lower Beechmont":["H","H"],"Main Beach":["C2","C2"],"Maudsland":["N3","N2"],"Mermaid Beach":["C1","C1"],"Mermaid Waters":["C1","C1"],"Merrimac":["C1","C1"],"Miami":["S3","S3"],"Molendinar":["N1","N1"],"Mudgeeraba":["C1","C1"],"Natural Bridge":["H","H"],"Nerang":["C2","C2"],"Numinbah Valley":["H","H"],"Ormeau":["N5","N3"],"Ormeau Hills":["N5","N3"],"Oxenford":["N3","N2"],"Pacific Pines":["N3","N2"],"Palm Beach":["S2","S2"],"Paradise Point":["N2","N1"],"Parkwood":["N1","N1"],"Pimpama":["N5","N3"],"Reedy Creek":["S3","S3"],"Robina":["C1","C1"],"Runaway Bay":["N2","N1"],"Sanctuary Cove":["N3","N2"],"Southport":["N1","N1"],"Springbrook":["H","H"],"Stapylton":["N5","N3"],"Surfers Paradise":["C2","C2"],"Tallai":["C1","C1"],"Tallebudgera":["S2","S2"],"Tallebudgera Valley":["S2","S2"],"Tamborine Mountain":["H","H"],"Tugun":["S1","S1"],"Upper Coomera":["N4","N3"],"Varsity Lakes":["S3","S3"],"Willow Vale":["N4","N3"],"Wongawallan":["H","H"],"Worongary":["C1","C1"],"Yatala":["N5","N3"]};
-const OOL_RATES = {"S1":[80,90,100,105,115,165,240,290],"S2":[90,100,105,115,120,175,255,310],"S3":[95,105,115,120,130,185,265,320],"C1":[110,120,125,135,140,200,275,330],"C2":[125,135,140,150,155,225,305,370],"N1":[125,135,145,150,160,225,305,370],"N2":[140,150,160,170,180,235,305,370],"N3":[145,155,165,175,185,240,305,370],"N4":[155,165,175,185,195,255,315,380],"N5":[165,175,185,195,205,265,325,390],"H":[175,190,200,210,220,305,330,400]};
-const BNE_RATES = {"S1":[280,295,310,320,335,450,530,640],"S2":[265,280,295,305,320,435,505,610],"S3":[255,270,280,295,305,420,485,585],"C1":[245,260,270,280,290,400,485,585],"C2":[245,260,270,280,290,400,485,585],"N1":[235,245,255,265,275,385,440,530],"N2":[210,225,235,240,250,365,420,505],"N3":[195,210,220,225,235,330,385,465],"H":[300,320,335,345,360,440,530,640]};
+const OOL_RATES = {"S1":[80,90,100,105,115,165,240,290,160],"S2":[90,100,105,115,120,175,255,310,175],"S3":[95,105,115,120,130,185,265,320,180],"C1":[110,120,125,135,140,200,275,330,200],"C2":[125,135,140,150,155,225,305,370,225],"N1":[125,135,145,150,160,225,305,370,225],"N2":[140,150,160,170,180,235,305,370,235],"N3":[145,155,165,175,185,240,305,370,240],"N4":[155,165,175,185,195,255,315,380,255],"N5":[165,175,185,195,205,265,325,390,265],"H":[175,190,200,210,220,305,330,400,305]};
+const BNE_RATES = {"S1":[280,295,310,320,335,450,530,640,450],"S2":[265,280,295,305,320,435,505,610,435],"S3":[255,270,280,295,305,420,485,585,420],"C1":[245,260,270,280,290,400,485,585,400],"C2":[245,260,270,280,290,400,485,585,400],"N1":[235,245,255,265,275,385,440,530,385],"N2":[210,225,235,240,250,365,420,505,360],"N3":[195,210,220,225,235,330,385,465,330],"H":[300,320,335,345,360,440,530,640,470]};
 const BM_ZONE = {"CBD":["Brisbane CBD","Spring Hill","Fortitude Valley","New Farm","Newstead","Teneriffe","Bowen Hills","Herston","Kelvin Grove","Paddington","Milton","Auchenflower","South Brisbane","West End","Highgate Hill","Kangaroo Point","East Brisbane","Woolloongabba","Dutton Park"],"BN1":["Hamilton","Ascot","Clayfield","Hendra","Albion","Nundah","Northgate","Banyo","Virginia","Wavell Heights","Kedron","Chermside","Stafford","Aspley","Geebung","Zillmere","Boondall","Taigum"],"BN2":["Sandgate","Brighton","Bracken Ridge","Bald Hills","Albany Creek","Eatons Hill","Strathpine","Brendale","Petrie","Kallangur","Murrumba Downs","Mango Hill","North Lakes","Deception Bay","Redcliffe","Scarborough","Margate","Clontarf"],"BE1":["Eagle Farm","Pinkenba","Murarrie","Cannon Hill","Morningside","Bulimba","Hawthorne","Balmoral","Tingalpa","Hemmant","Wynnum","Wynnum West","Manly","Lota","Carina"],"BE2":["Belmont","Gumdale","Wakerley","Capalaba","Birkdale","Thorneside","Alexandra Hills","Wellington Point","Ormiston","Cleveland","Thornlands","Victoria Point","Redland Bay"],"BS1":["Coorparoo","Camp Hill","Carina Heights","Carindale","Greenslopes","Holland Park","Mount Gravatt","Wishart","Mansfield","Annerley","Yeronga","Fairfield","Tarragindi","Moorooka","Salisbury"],"BS2":["Sunnybank","Sunnybank Hills","Robertson","Macgregor","Eight Mile Plains","Rochedale","Acacia Ridge","Calamvale","Parkinson","Browns Plains","Springwood","Underwood","Slacks Creek","Daisy Hill","Shailer Park","Logan Central","Woodridge","Rochedale South","Priestdale","Kingston","Loganlea","Meadowbrook","Marsden","Crestmead","Berrinba","Heritage Park","Regents Park","Hillcrest","Forestdale","Boronia Heights","Loganholme","Tanah Merah","Cornubia"],"BS3":["Carbrook","Waterford","Waterford West","Bethania","Edens Landing","Holmview","Beenleigh","Eagleby","Mount Warren Park","Windaroo","Bannockburn","Bahrs Scrub","Belivah","Park Ridge","Park Ridge South","Munruben","Logan Reserve","Chambers Flat","Buccan"],"BS4":["Greenbank","Logan Village","Yarrabilba","Wolffdene","Lyons","Jimboomba","Flagstone","New Beith","North Maclean","South Maclean","Stockleigh","Cedar Grove","Cedar Creek","Cedar Vale","Woodhill","Undullah"],"BW1":["Toowong","St Lucia","Taringa","Indooroopilly","Chapel Hill","Kenmore","Fig Tree Pocket","Graceville","Sherwood","Corinda","Oxley","Ashgrove","Bardon","Red Hill","The Gap","Enoggera","Mitchelton","Keperra","Ferny Grove"],"BW2":["Jindalee","Mount Ommaney","Sinnamon Park","Seventeen Mile Rocks","Darra","Richlands","Inala","Forest Lake","Wacol"],"BW3":["Springfield","Springfield Lakes","Springfield Central","Spring Mountain","Brookwater","Augustine Heights","Goodna","Gailes","Camira","Carole Park","Bellbird Park","Collingwood Park","Riverview","Redbank","Redbank Plains","Moggill","Bellbowrie"],"BW4":["Ipswich","North Ipswich","East Ipswich","West Ipswich","Booval","Bundamba","Blackstone","Silkstone","Eastern Heights","Raceview","Yamanto","Flinders View","Deebing Heights","Churchill","One Mile","Leichhardt","Wulkuraka","Coalfalls","Sadliers Crossing","Woodend","Tivoli","Dinmore","Swanbank","White Rock","Ripley","South Ripley","Brassall","Karana Downs","Karalee","Chuwar","Barellan Point"],"BW5":["Rosewood","Walloon","Marburg","Karrabin","Thagoona","Haigslea","Grandchester","Amberley","Willowbank","Muirlea","Pine Mountain"],"BN3":["Narangba","Burpengary","Burpengary East","Morayfield","Caboolture","Caboolture South","Upper Caboolture","Elimbah","Wamuran","Beachmere"],"BN4":["Bribie Island","Bongaree","Bellara","Banksia Beach","White Patch","Woorim","Ningi","Sandstone Point","Godwin Beach","Toorbul","Donnybrook"]};
-const BM_RATES = {"CBD":[95,105,110,120,125,180,255,310],"BN1":[85,95,100,110,115,170,240,290],"BN2":[125,135,145,150,160,215,280,340],"BE1":[85,95,100,110,115,170,240,290],"BE2":[130,140,150,155,165,220,285,345],"BS1":[105,115,120,130,135,195,260,315],"BS2":[140,150,160,165,175,235,295,355],"BS3":[155,170,180,185,195,255,315,380],"BS4":[185,200,210,220,230,290,345,415],"BW1":[115,125,135,140,150,205,270,325],"BW2":[135,145,155,160,170,225,290,350],"BW3":[155,170,180,185,195,255,315,380],"BW4":[185,200,210,220,230,290,345,415],"BW5":[225,240,250,265,275,340,395,475],"BN3":[165,180,190,195,205,265,325,390],"BN4":[225,240,250,265,275,340,395,475]};
+const BM_RATES = {"CBD":[95,105,110,120,125,180,255,310,180],"BN1":[85,95,100,110,115,170,240,290,165],"BN2":[125,135,145,150,160,215,280,340,215],"BE1":[85,95,100,110,115,170,240,290,165],"BE2":[130,140,150,155,165,220,285,345,220],"BS1":[105,115,120,130,135,195,260,315,195],"BS2":[140,150,160,165,175,235,295,355,235],"BS3":[155,170,180,185,195,255,315,380,255],"BS4":[185,200,210,220,230,290,345,415,300],"BW1":[115,125,135,140,150,205,270,325,205],"BW2":[135,145,155,160,170,225,290,350,225],"BW3":[155,170,180,185,195,255,315,380,255],"BW4":[185,200,210,220,230,290,345,415,300],"BW5":[225,240,250,265,275,340,395,475,360],"BN3":[165,180,190,195,205,265,325,390,265],"BN4":[225,240,250,265,275,340,395,475,360]};
 const BM_SUBURB = {}; Object.keys(BM_ZONE).forEach((z) => { BM_ZONE[z].forEach((s) => { BM_SUBURB[s] = z; }); });
 /* Brisbane metro -> Gold Coast Airport. A SEPARATE band map on purpose: the
    BM_ZONE bands are drawn around distance to Brisbane Airport and say nothing
@@ -130,7 +130,7 @@ const BM_SUBURB = {}; Object.keys(BM_ZONE).forEach((z) => { BM_ZONE[z].forEach((
    $275 for the 105 km BNE<->OOL run this file already charges $280 for.
    MUST stay identical to BM_OOL_ZONE / BM_OOL_RATES in the page. */
 const BM_OOL_ZONE = {"OM1":["Bahrs Scrub","Bannockburn","Beenleigh","Belivah","Bethania","Buccan","Carbrook","Cedar Creek","Cornubia","Crestmead","Daisy Hill","Eagleby","Edens Landing","Holmview","Jimboomba","Kingston","Logan Central","Logan Village","Loganholme","Loganlea","Marsden","Meadowbrook","Mount Warren Park","Priestdale","Shailer Park","Slacks Creek","Springwood","Tanah Merah","Underwood","Waterford","Waterford West","Windaroo","Wolffdene","Woodridge"],"OM2":["Acacia Ridge","Alexandra Hills","Annerley","Belmont","Berrinba","Boronia Heights","Browns Plains","Calamvale","Camp Hill","Capalaba","Carina Heights","Carindale","Cedar Grove","Cedar Vale","Chambers Flat","Cleveland","Dutton Park","Eight Mile Plains","Fairfield","Forest Lake","Forestdale","Greenslopes","Gumdale","Heritage Park","Hillcrest","Holland Park","Logan Reserve","Macgregor","Mansfield","Moorooka","Mount Gravatt","Ormiston","Park Ridge","Park Ridge South","Parkinson","Redland Bay","Regents Park","Robertson","Rochedale","Rochedale South","Salisbury","Stockleigh","Sunnybank","Sunnybank Hills","Tarragindi","Thornlands","Tingalpa","Victoria Point","Wakerley","Wishart","Woodhill","Woolloongabba","Yarrabilba"],"OM3":["Albion","Ascot","Ashgrove","Auchenflower","Augustine Heights","Balmoral","Bardon","Bellbird Park","Birkdale","Bowen Hills","Brisbane CBD","Brookwater","Bulimba","Camira","Cannon Hill","Carina","Carole Park","Chermside","Clayfield","Collingwood Park","Coorparoo","Corinda","Darra","Dinmore","Eagle Farm","East Brisbane","Enoggera","Fortitude Valley","Gailes","Goodna","Graceville","Greenbank","Hamilton","Hawthorne","Hemmant","Hendra","Herston","Highgate Hill","Inala","Indooroopilly","Jindalee","Kangaroo Point","Kedron","Kelvin Grove","Lota","Manly","Milton","Mitchelton","Morningside","Mount Ommaney","Munruben","Murarrie","New Beith","New Farm","Newstead","North Maclean","Northgate","Nundah","Oxley","Paddington","Pinkenba","Red Hill","Redbank","Richlands","Riverview","Seventeen Mile Rocks","Sherwood","Sinnamon Park","South Brisbane","South Maclean","Spring Hill","Spring Mountain","Springfield","Springfield Central","Springfield Lakes","St Lucia","Stafford","Taringa","Teneriffe","Thorneside","Toowong","Wacol","Wavell Heights","Wellington Point","West End","Wynnum","Wynnum West","Yeronga"],"OM4":["Albany Creek","Aspley","Banyo","Barellan Point","Bellbowrie","Blackstone","Boondall","Booval","Bracken Ridge","Brassall","Brighton","Bundamba","Chapel Hill","Churchill","Chuwar","Coalfalls","Deebing Heights","East Ipswich","Eastern Heights","Eatons Hill","Ferny Grove","Fig Tree Pocket","Flagstone","Flinders View","Geebung","Ipswich","Karalee","Karana Downs","Kenmore","Keperra","Muirlea","North Ipswich","Raceview","Redbank Plains","Ripley","Sadliers Crossing","Sandgate","Silkstone","South Ripley","Swanbank","Taigum","The Gap","Tivoli","Virginia","West Ipswich","White Rock","Woodend","Yamanto","Zillmere"],"OM5":["Amberley","Bald Hills","Brendale","Clontarf","Deception Bay","Haigslea","Kallangur","Karrabin","Leichhardt","Lyons","Mango Hill","Marburg","Margate","Moggill","Murrumba Downs","North Lakes","One Mile","Petrie","Pine Mountain","Redcliffe","Rosewood","Scarborough","Strathpine","Thagoona","Undullah","Walloon","Willowbank","Wulkuraka"]};
-const BM_OOL_RATES = {"OM1":[225,235,245,255,265,360,420,505],"OM2":[255,270,280,290,300,410,475,570],"OM3":[275,290,300,315,325,440,515,620],"OM4":[300,315,330,345,355,480,560,675],"OM5":[320,335,350,365,380,515,600,720]};
+const BM_OOL_RATES = {"OM1":[225,235,245,255,265,360,420,505,360],"OM2":[255,270,280,290,300,410,475,570,410],"OM3":[275,290,300,315,325,440,515,620,440],"OM4":[300,315,330,345,355,480,560,675,480],"OM5":[320,335,350,365,380,515,600,720,515]};
 const BM_OOL_SUBURB = {}; Object.keys(BM_OOL_ZONE).forEach((z) => { BM_OOL_ZONE[z].forEach((s) => { BM_OOL_SUBURB[s] = z; }); });
 /* Long-distance regional routes — Sunshine Coast, Toowoomba and Byron Bay.
    These MUST stay identical to LD_ZONE / LD_BNE_RATES / LD_OOL_RATES in the
@@ -139,15 +139,29 @@ const BM_OOL_SUBURB = {}; Object.keys(BM_OOL_ZONE).forEach((z) => { BM_OOL_ZONE[
    Held with the page's LD_LIVE flag off: until that flips, the booking form
    never offers these destinations, so these tables are simply unreachable. */
 const LD_ZONE = {"SC1":["Caloundra","Golden Beach","Pelican Waters","Currimundi","Wurtulla","Warana","Buddina","Minyama"],"SC2":["Mooloolaba","Alexandra Headland","Maroochydore","Cotton Tree","Sunshine Coast Airport (MCY)","Buderim","Sippy Downs","Mountain Creek","Kuluin"],"SC3":["Coolum Beach","Peregian Beach","Peregian Springs","Marcoola","Mudjimba","Twin Waters","Yaroomba"],"SC4":["Noosa Heads","Noosaville","Noosa Junction","Sunshine Beach","Sunrise Beach","Tewantin","Doonan","Eumundi"],"TWB":["Toowoomba","East Toowoomba","North Toowoomba","South Toowoomba","Harristown","Darling Heights","Centenary Heights","Rangeville","Middle Ridge","Kearneys Spring","Wilsonton","Wilsonton Heights","Rockville","Harlaxton","Mount Lofty","Mount Kynoch","Prince Henry Heights","Redwood","Cranley","Glenvale","Torrington","Drayton","Cotswold Hills","Top Camp","Athol","Charlton","Wellcamp","Westbrook","Highfields","Blue Mountain Heights","Kleinton","Gowrie Junction","Meringandan West","Hodgson Vale","Vale View","Preston"],"BYR":["Byron Bay","Suffolk Park","Ewingsdale","Bangalow","Broken Head"],"AZ":["Beerwah"]};
-const LD_BNE_RATES = {"SC1":[280,295,305,320,330,430,495,595],"SC2":[305,320,335,345,360,470,545,655],"SC3":[330,345,360,375,390,505,590,710],"SC4":[375,395,410,425,440,580,675,810],"TWB":[395,415,430,450,465,605,705,850],"BYR":[450,475,495,510,530,695,810,975],"AZ":[235,250,260,275,285,370,430,520]};
-const LD_OOL_RATES = {"BYR":[220,235,245,260,270,365,425,510],"AZ":[425,450,470,485,505,670,785,945]};
+const LD_BNE_RATES = {"SC1":[280,295,305,320,330,430,495,595,435],"SC2":[305,320,335,345,360,470,545,655,470],"SC3":[330,345,360,375,390,505,590,710,510],"SC4":[375,395,410,425,440,580,675,810,580],"TWB":[395,415,430,450,465,605,705,850,610],"BYR":[450,475,495,510,530,695,810,975,695],"AZ":[235,250,260,275,285,370,430,520,375]};
+const LD_OOL_RATES = {"BYR":[220,235,245,260,270,365,425,510,365],"AZ":[425,450,470,485,505,670,785,945,670]};
 const LD_SUBURB = {}; Object.keys(LD_ZONE).forEach((z) => { LD_ZONE[z].forEach((s) => { LD_SUBURB[s] = z; }); });
 const OOL = "Gold Coast Airport (OOL)", BNE = "Brisbane Airport (BNE)";
 const CRUISE = "Brisbane Cruise Terminal (Pinkenba)", CRUISE_EXTRA = 25;
 const VEHICLES = [
   "Sedan", "SUV", "People Mover", "Luxury Sedan", "Luxury Minivan",
-  "Mercedes Sprinter 10-Seater", "Mercedes Sprinter 14-Seater", "Mercedes Sprinter 18-Seater"
+  "Mercedes Sprinter 10-Seater", "Mercedes Sprinter 14-Seater", "Mercedes Sprinter 18-Seater",
+  /* First class (Aman, 11 Dec 2026): Mercedes S-Class, BMW 7 Series or Audi A8.
+     LAST on purpose, not after the Luxury Minivan where it sits by price: every
+     table below is index-for-index with this list, and a page loaded before the
+     deploy reads a quote by position. The pages show it after the Luxury Minivan.
+     Its fare is the Sprinter 10 fare, kept between 35% and 50% above the Luxury
+     Sedan ("similar price to the 10 seater Sprinter, a little less or more where
+     it is too much or too little"): never under Luxury Sedan x 1.35 (up to the
+     next $5), never over Luxury Sedan x 1.50 (nearest $5). */
+  "First Class Sedan"
 ];
+/* A first class car is confirmed by the office before anyone pays: the website
+   takes it as a request only, so /create-checkout refuses it. The office can
+   still send a deposit or payment link once the car is confirmed. */
+const REQUEST_ONLY = new Set(["First Class Sedan"]);
+const REQUEST_ONLY_ERROR = "A first class car is confirmed by our office before any payment. Please use Request booking and we will confirm your car, usually within the hour.";
 /* The 18-seater has airport and cruise TRANSFER fares - the eighth column of
    every rate table, the Sprinter 14 fare x 1.20 rounded up to the next $5
    (Aman, 3 Nov 2026) - and, since 27 Nov 2026, an hourly rate like the other
@@ -170,12 +184,14 @@ const VEHICLE_ALIASES = {
    (was 115), Luxury Sedan 110 (was 125), Luxury Minivan 125
    (was 135), Sprinter 10-seater 135
    (was 160), 14-seater 150 (was 185), 18-seater 165 (was quoted by hand).
+   First Class Sedan 150 (11 Dec 2026: the Sprinter 10 rate, lifted to 35% over
+   the Luxury Sedan like its transfer fares).
    Three hours is the floor -
    below that two one-ways are the better product - and past six hours it is
    charter work with its own half-day and full-day rates. No evening loading:
    the product exists for nights out, so the same rate applies at any hour.
    MUST match HOURLY_RATES / HOURLY_HOURS in index.html. */
-const HOURLY_RATES = [90, 100, 100, 110, 125, 135, 150, 165];
+const HOURLY_RATES = [90, 100, 100, 110, 125, 135, 150, 165, 150];
 const HOURLY_MIN_HOURS = 3, HOURLY_MAX_HOURS = 6;
 /* A booking can be held for 1 to 16 hours, but only 3 to 6 has an online
    price (baseFareForBooking). Longer - or shorter - is charter work the office
@@ -1137,6 +1153,7 @@ app.post("/create-checkout", async (req, res) => {
   try {
     if (!stripe) return res.status(500).json({ error: "Payments are not configured on the server" });
     const b = normaliseAddresses(req.body || {});
+    if (REQUEST_ONLY.has(VEHICLE_ALIASES[b.vehicle] || b.vehicle)) return res.status(400).json({ error: REQUEST_ONLY_ERROR });
     const fare = await fareForBooking(b);
     if (fare == null) {
       return res.status(400).json({ error: "This route or vehicle needs a manual quote — please email or call us." });
@@ -1497,6 +1514,9 @@ const AGENT_PLACES = [OOL, BNE, CRUISE]
   .concat(Object.keys(LD_SUBURB).sort());
 portal = require("./agent-portal")({
   app, stripe, computeFare, VEHICLES,
+  /* Request-only classes are hidden from agencies and the booking API (Aman, 12 Dec 2026):
+     an agent booking is confirmed on the spot, and a first class car is confirmed by the office first. */
+  isRequestOnly: (v) => REQUEST_ONLY.has(VEHICLE_ALIASES[v] || v),
   /* agents and the booking API keep six hours' notice (see MIN_LEAD_HOURS) */
   leadTimeShortfall: (d, t) => leadTimeShortfall(d, t, AGENT_LEAD_HOURS), LEAD_TIME_ERROR: leadTimeErrorFor(AGENT_LEAD_HOURS),
   makeRef, bookingSummary, mailer, BOOKINGS_EMAIL,
@@ -1521,7 +1541,7 @@ if (!portal || typeof portal.saveWebBooking !== "function") {
 try {
   if (portal && portal.auth) {
     require("./booking-api")({ app, pool: portal.pool, auth: portal.auth, requireAdmin: portal.requireAdmin,
-      VEHICLES, PLACES: AGENT_PLACES, HUBS: [OOL, BNE, CRUISE] });
+      VEHICLES: VEHICLES.filter((v) => !REQUEST_ONLY.has(v)), PLACES: AGENT_PLACES, HUBS: [OOL, BNE, CRUISE] });
   }
 } catch (err) {
   console.error("Booking API not mounted (bookings unaffected):", err.message);
@@ -1627,7 +1647,7 @@ try {
    assistants are built on top of app.locals.assist. Wrapped like the rest. */
 try {
   app.locals.assist = require("./assist-tools")({
-    VEHICLES, VEHICLE_ALIASES, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
+    VEHICLES, VEHICLE_ALIASES, REQUEST_ONLY, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
     computeFare, leadTimeShortfall, MIN_LEAD_HOURS, returnTransfer, RETURN_DISCOUNT,
     CHILD_SEAT_PRICE, TRAILER_PRICE, PLACES: AGENT_PLACES, HUBS: [OOL, BNE, CRUISE],
     base: () => "http://127.0.0.1:" + httpServer.address().port,

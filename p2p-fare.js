@@ -55,6 +55,12 @@ const CLASS_ADDER = [
   45,   // Luxury Minivan
   135,  // Mercedes Sprinter 10-Seater
   195,  // Mercedes Sprinter 14-Seater
+  null, // Mercedes Sprinter 18-Seater: no banded price (QUOTE_ONLY)
+  /* First Class Sedan (11 Dec 2026). Not the Sprinter 10's +135: on the
+     shortest hop that is $215 against $115 for the Luxury Sedan. +100 lands
+     on its airport fares through the middle of the ladder (40 km $225,
+     65 km $265, the same as the zone tables). */
+  100,
 ];
 
 /* Slow or remote ground, where distance alone underprices the job. These are

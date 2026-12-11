@@ -29,7 +29,7 @@
  * ------------------------------------------------------------------------ */
 module.exports = function installAssist(ctx) {
   const {
-    VEHICLES, VEHICLE_ALIASES, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
+    VEHICLES, VEHICLE_ALIASES, REQUEST_ONLY, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
     computeFare, leadTimeShortfall, MIN_LEAD_HOURS, returnTransfer, RETURN_DISCOUNT,
     CHILD_SEAT_PRICE, TRAILER_PRICE, PLACES, HUBS, base,
   } = ctx;
@@ -41,7 +41,7 @@ module.exports = function installAssist(ctx) {
 
   /* Seats and bags by vehicle, index-for-index with VEHICLES. The same figures
      as the booking form and fares.json; the server had no copy until now. */
-  const SEATS = [3, 4, 6, 3, 6, 10, 14, 18], BAGS = [2, 4, 5, 2, 6, 11, 15, 18];
+  const SEATS = [3, 4, 6, 3, 6, 10, 14, 18, 3], BAGS = [2, 4, 5, 2, 6, 11, 15, 18, 2];
   if (VEHICLES.length !== SEATS.length) throw new Error("the vehicle list changed - update SEATS and BAGS in assist-tools.js");
   const MAX_SEATS = Math.max.apply(null, SEATS);
 
@@ -106,7 +106,9 @@ module.exports = function installAssist(ctx) {
     if (m) { VEH_BY_NORM.set("sprinter " + m[1], i); VEH_BY_NORM.set("mercedes sprinter " + m[1], i); VEH_BY_NORM.set(m[1] + " seater sprinter", i); }
   });
   Object.keys(VEHICLE_ALIASES || {}).forEach((a) => { const i = VEHICLES.indexOf(VEHICLE_ALIASES[a]); if (i !== -1) VEH_BY_NORM.set(norm(a), i); });
-  [["v class", "Luxury Minivan"], ["mercedes v class", "Luxury Minivan"], ["minivan", "Luxury Minivan"]].forEach(([a, v]) => { const i = VEHICLES.indexOf(v); if (i !== -1) VEH_BY_NORM.set(a, i); });
+  [["v class", "Luxury Minivan"], ["mercedes v class", "Luxury Minivan"], ["minivan", "Luxury Minivan"],
+    ["first class", "First Class Sedan"], ["s class", "First Class Sedan"], ["mercedes s class", "First Class Sedan"],
+    ["bmw 7 series", "First Class Sedan"], ["7 series", "First Class Sedan"], ["audi a8", "First Class Sedan"]].forEach(([a, v]) => { const i = VEHICLES.indexOf(v); if (i !== -1) VEH_BY_NORM.set(a, i); });
   const vehicleIndex = (v) => { const i = VEH_BY_NORM.get(norm(v)); return i == null ? -1 : i; };
 
   /* ---- time ------------------------------------------------------------- */
@@ -185,6 +187,8 @@ module.exports = function installAssist(ctx) {
   const enc = (s) => encodeURIComponent(s).replace(/%28/g, "(").replace(/%29/g, ")");
   const linkFor = (pu, dro) => SITE + "/?pu=" + enc(pu) + (dro ? "&do=" + enc(dro) : "") + "#book";
   const hourlyLink = (hours, pu) => SITE + "/?hours=" + hours + (pu ? "&pu=" + enc(pu) : "") + "#book";
+  /* said on a first class row: the form takes a request for it, never a card payment */
+  const REQUEST_ONLY_NOTE = "Request only: our office confirms this car before any payment. The booking form sends a request for it; there is no card payment online for this class.";
   const LINK_NOTE = "The link fills in the places only. The traveller chooses the vehicle, the date and the time on the form, and can pay there or request the booking without paying.";
 
   function pax(v) {
@@ -231,6 +235,7 @@ module.exports = function installAssist(ctx) {
       const row = { vehicle: v, seats: SEATS[k], bags: BAGS[k], one_way_aud: f == null ? null : f, return_aud: f == null ? null : returnTransfer(f), total_aud: f == null ? null : totalFor(f) };
       if (p.n) row.fits_the_group = SEATS[k] >= p.n;
       if (f == null) row.note = "quoted by hand for this trip";
+      if (REQUEST_ONLY && REQUEST_ONLY.has(v)) row.booking = REQUEST_ONLY_NOTE;
       return row;
     });
     const best = p.n ? vehicles.filter((r) => r.fits_the_group && r.one_way_aud != null).sort((a, b) => a.one_way_aud - b.one_way_aud)[0] : null;
@@ -265,6 +270,7 @@ module.exports = function installAssist(ctx) {
       const row = { vehicle: v, seats: SEATS[k], bags: BAGS[k], per_hour_aud: r == null ? null : r, total_aud: r == null ? null : r * h };
       if (p.n) row.fits_the_group = SEATS[k] >= p.n;
       if (r == null) row.note = "quoted by hand";
+      if (REQUEST_ONLY && REQUEST_ONLY.has(v)) row.booking = REQUEST_ONLY_NOTE;
       return row;
     });
     return {
