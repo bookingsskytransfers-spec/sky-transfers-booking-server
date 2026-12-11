@@ -129,8 +129,14 @@ eq(p2p.fare({ pickupSuburb: "Broadbeach", dropoffSuburb: "Southport", km: 20, ve
   "a vehicle that does not exist is refused");
 eq(p2p.fare({ pickupSuburb: "Broadbeach", dropoffSuburb: "Southport", km: 20, vehicle: "" }), null,
   "so is an empty vehicle");
-ok(p2p.CLASS_ADDER.length === VEHICLES.length - 1,
-  "there is one class adder per priceable vehicle (" + p2p.CLASS_ADDER.length + " adders, " + VEHICLES.length + " vehicles incl. the quote-only one)");
+ok(p2p.CLASS_ADDER.length === VEHICLES.length,
+  "there is one class adder per vehicle (" + p2p.CLASS_ADDER.length + " adders, " + VEHICLES.length + " vehicles; the quote-only one is null)");
+ok(p2p.CLASS_ADDER[VEHICLES.indexOf("Mercedes Sprinter 18-Seater")] === null, "the 18-seater has no class adder");
+/* First Class Sedan (11 Dec 2026): the last vehicle, Sedan + $100 between suburbs */
+eq(VEHICLES[VEHICLES.length - 1], "First Class Sedan", "First Class Sedan is the last vehicle, so no older index moves");
+eq(p2p.CLASS_ADDER[VEHICLES.indexOf("First Class Sedan")], 100, "First Class Sedan is the Sedan fare + $100 between suburbs");
+eq(p2p.fare({ pickupSuburb: "Broadbeach", dropoffSuburb: "Southport", km: 20, vehicle: "First Class Sedan" }),
+  p2p.fare({ pickupSuburb: "Broadbeach", dropoffSuburb: "Southport", km: 20, vehicle: "Sedan" }) + 100, "Broadbeach to Southport first class = Sedan + $100");
 
 /* ----------------------------------------------------------------- the edges */
 section("rubbish in");
@@ -274,7 +280,8 @@ section("Australia Zoo (Beerwah) day trips");
 {
   const AZB = table("LD_BNE_RATES").AZ, AZO = table("LD_OOL_RATES").AZ;
   ok(LD_SUBURB["Beerwah"] === "AZ", "Beerwah is the AZ zone in stripe-server.js");
-  ok(Array.isArray(AZB) && AZB.length === 8 && Array.isArray(AZO) && AZO.length === 8, "AZ has an 8-vehicle row (18-seater included) for both airports");
+  ok(Array.isArray(AZB) && AZB.length === 9 && Array.isArray(AZO) && AZO.length === 9, "AZ has a 9-vehicle row (18-seater and First Class Sedan included) for both airports");
+  eq(p2p.fare({ pickupSuburb: "Brisbane CBD", dropoffSuburb: "Beerwah", km: 85.0, vehicle: "First Class Sedan" }), AZB[8], "Brisbane CBD -> zoo first class = the Brisbane Airport first class fare");
   for (let i = 0; i < 7; i++) {
     eq(p2p.fare({ pickupSuburb: "Brisbane CBD", dropoffSuburb: "Beerwah", km: 85.0, vehicle: VEHICLES[i] }), AZB[i],
       "Brisbane CBD (85 km) -> zoo in a " + VEHICLES[i] + " = the Brisbane Airport fare");

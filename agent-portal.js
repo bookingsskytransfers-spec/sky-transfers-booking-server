@@ -24,8 +24,15 @@ module.exports = function installAgentPortal(ctx) {
     /* The website's own confirmation pieces, so what the office sends a guest
        is byte-for-byte what the site would have sent. */
     bookingPdf, bookingEmailHtml, guestAttachments, fareForBooking, returnLeg, HUB_NAMES,
-    hourlyHours, normaliseAddresses, COMPANY,
+    hourlyHours, normaliseAddresses, COMPANY, isRequestOnly,
   } = ctx;
+  /* Request-only classes (First Class Sedan, 12 Dec 2026): the office confirms the
+     car before anyone pays, and an agent booking is confirmed on the spot - so
+     agencies and the booking API neither see nor book them. The office, booking
+     on an agency's behalf, still can. */
+  const requestOnly = (v) => typeof isRequestOnly === "function" && isRequestOnly(v);
+  const agentVehicles = () => (officeNow() ? VEHICLES : VEHICLES.filter((v) => !requestOnly(v)));
+  const REQUEST_ONLY_AGENT = "A First Class Sedan is confirmed by our office first - call or WhatsApp +61 481 437 772, or email us, and we will book it for you.";
   const hoursOf = (b) => (typeof hourlyHours === "function" ? hourlyHours(b) : null);
   const { Pool } = require("pg");
   const crypto = require("crypto");
@@ -597,7 +604,7 @@ module.exports = function installAgentPortal(ctx) {
   /* The portal holds no rate tables of its own — it asks for the same places
      and the same fares the public site is quoting, so the two cannot drift. */
   app.get("/agent/places", requireAgent, (req, res) => {
-    res.json({ places: PLACES_FOR_AGENTS, vehicles: VEHICLES, rateCard: onCard(req.agent) ? card.publicCard() : null, interstate: ix.publicList() });
+    res.json({ places: PLACES_FOR_AGENTS, vehicles: agentVehicles(), rateCard: onCard(req.agent) ? card.publicCard() : null, interstate: ix.publicList() });
   });
 
   /* ---- pricing: exactly what the public site charges --------------------
@@ -762,8 +769,9 @@ module.exports = function installAgentPortal(ctx) {
       }
       const pct = agentPct(req.agent);
       const isReturn = !t.hours && !!body.returnTrip;
-      const fares = await Promise.all(VEHICLES.map((v) => agentFare(t, v).catch(() => null)));
-      const out = VEHICLES.map((v, i) => {
+      const VL = agentVehicles();
+      const fares = await Promise.all(VL.map((v) => agentFare(t, v).catch(() => null)));
+      const out = VL.map((v, i) => {
         const r = fares[i];
         if (r == null) return null;
         /* the transfer price for what was asked: one way, both legs (at the
@@ -809,6 +817,7 @@ module.exports = function installAgentPortal(ctx) {
     }
     const email = String(b.email || "").trim();
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { error: "That passenger email doesn't look right." };
+    if (requestOnly(b.vehicle) && !officeNow()) return { error: REQUEST_ONLY_AGENT };
     const priced = await agentFare(t, b.vehicle);
     if (priced == null) return { error: t.stops.length ? "We couldn't price the trip with those stops — check each stop was picked from the list, or call us." : "That trip needs a manual quote — please call us." };
     const fare = priced.fare;
@@ -2135,9 +2144,12 @@ button{font:600 16px/1 inherit;padding:16px 26px;border:0;border-radius:9px;curs
           AND pickup = $2 AND dropoff = $3
           AND pickup_date IS NOT DISTINCT FROM $4::date
           AND COALESCE(pickup_time, '') = COALESCE($5, '')
+          AND NOT (COALESCE(vehicle, '') = ANY($6::text[]))
           AND created_at > now() - interval '60 days'
         ORDER BY created_at DESC LIMIT 1`,
-      [q.email, q.pickup || null, q.dropoff || null, date, q.time || ""]);
+      /* $6: a request-only car (First Class Sedan) keeps its own reference - a card
+         payment for another vehicle on the same trip must never mark it paid */
+      [q.email, q.pickup || null, q.dropoff || null, date, q.time || "", VEHICLES.filter(requestOnly)]);
     return rows[0] ? rows[0].ref : null;
   }
 

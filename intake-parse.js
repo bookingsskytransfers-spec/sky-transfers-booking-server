@@ -93,7 +93,11 @@ function parseVehicle(s, classes, pax) {
     if ((big && +big[1] >= 22) || /\b5[0-7][ -]?(seats?|seater)\b/.test(t) ||
         /^\s*(\d+\s*x\s*)?((full[- ]?size|large|luxury|big)\s+)?coach(\s+bus)?\s*$/.test(t)) return COACH;
   }
+  /* first class before the luxury sedan. The bare words "first class" only name
+     the car when a car word follows or they are the whole value - "Emirates
+     First Class arrival - SUV" is an SUV - and "business class" never does. */
   const map = [[/v.?class|luxury (mini)?van|lux(ury)? people/, "Luxury Minivan"],
+    [/\b(?:first|1st)[- ]?class[ \u00a0]+(?:sedans?|cars?|vehicles?|limo(?:s|usines?)?)\b|^\s*(?:first|1st)[- ]?class\s*$|(?:^|[^'\u2019\w])s[- ]?class\b|\b7[- ]?series\b|\baudi[ \u00a0]+a8 ?l?\b|\bmaybach\b(?!.*\b(?:gls|suv)\b)/, "First Class Sedan"],
     [/lux(ury)? sedan|lexus|executive|prestige/, "Luxury Sedan"], [/people ?mover|minivan|carnival|van|\b7 ?seat/, "People Mover"],
     [/suv/, "SUV"], [/sedan|car\b|standard/, "Sedan"]];
   for (const [re, cls] of map) if (re.test(t) && ok(cls)) return cls;
