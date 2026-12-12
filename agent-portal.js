@@ -24,7 +24,7 @@ module.exports = function installAgentPortal(ctx) {
     /* The website's own confirmation pieces, so what the office sends a guest
        is byte-for-byte what the site would have sent. */
     bookingPdf, bookingEmailHtml, guestAttachments, fareForBooking, returnLeg, HUB_NAMES,
-    hourlyHours, normaliseAddresses, COMPANY, isRequestOnly,
+    hourlyHours, normaliseAddresses, COMPANY, isRequestOnly, trailerAllowed,
   } = ctx;
   /* Request-only classes (First Class Sedan, 12 Dec 2026): the office confirms the
      car before anyone pays, and an agent booking is confirmed on the spot - so
@@ -32,6 +32,12 @@ module.exports = function installAgentPortal(ctx) {
      on an agency's behalf, still can. */
   const requestOnly = (v) => typeof isRequestOnly === "function" && isRequestOnly(v);
   const agentVehicles = () => (officeNow() ? VEHICLES : VEHICLES.filter((v) => !requestOnly(v)));
+  /* The trailer goes with the Luxury Minivan and the Sprinters only (12 Dec 2026).
+     Agencies and the booking API are refused it with any other vehicle; the office
+     is not, and a booking that already had one keeps it while the vehicle stays. */
+  const TRAILER_AGENT = "The luggage trailer is available with the Luxury Minivan and the Mercedes Sprinters only - choose one of those, or set the trailer to No.";
+  /* the rate card's 21-seat mini bus is not one of the vehicles Aman ruled out, so it keeps its trailer */
+  const towOk = (v) => typeof trailerAllowed !== "function" || trailerAllowed(v) || v === card.MINIBUS;
   const REQUEST_ONLY_AGENT = "A First Class Sedan is confirmed by our office first - call or WhatsApp +61 481 437 772, or email us, and we will book it for you.";
   const hoursOf = (b) => (typeof hourlyHours === "function" ? hourlyHours(b) : null);
   const { Pool } = require("pg");
@@ -801,6 +807,8 @@ module.exports = function installAgentPortal(ctx) {
   async function priceBooking(b, pct, agent, opts) {
     if (b.interstate) return ixBooking(b);
     const returnDiscount = !!(opts && opts.returnDiscount);
+    /* before the rate-card branch, so a card trip is held to it as well */
+    if ((b.trailer === true || b.trailer === "true") && b.vehicle && !towOk(b.vehicle) && !officeNow() && !(opts && opts.trailerKept)) return { error: TRAILER_AGENT };
     const svc = onCard(agent) ? applyService(b) : null;
     if (b.service && !svc && onCard(agent)) return { error: "That rate card service isn't on the card any more - choose another, or call us." };
     if (b.service && !onCard(agent)) return { error: "Your agency isn't on the rate card - book it as a normal trip." };
@@ -1291,7 +1299,8 @@ module.exports = function installAgentPortal(ctx) {
         let was = null; try { was = old.ends ? JSON.parse(old.ends).ix : null; } catch (e) {}
         b.interstate = was || { product: old.rate_card.slice(3) };
       }
-      const p = await priceBooking(b, pct, req.agent, { returnDiscount: Date.parse(old.created_at) < AGENT_FULL_RETURN_FROM });
+      const p = await priceBooking(b, pct, req.agent, { returnDiscount: Date.parse(old.created_at) < AGENT_FULL_RETURN_FROM,
+        trailerKept: !!old.trailer && old.vehicle === b.vehicle });
       if (p.error) return res.status(400).json({ error: p.error });
 
       await pool.query(

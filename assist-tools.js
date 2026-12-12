@@ -29,7 +29,7 @@
  * ------------------------------------------------------------------------ */
 module.exports = function installAssist(ctx) {
   const {
-    VEHICLES, VEHICLE_ALIASES, REQUEST_ONLY, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
+    VEHICLES, VEHICLE_ALIASES, REQUEST_ONLY, TRAILER_VEHICLES, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
     computeFare, leadTimeShortfall, MIN_LEAD_HOURS, returnTransfer, RETURN_DISCOUNT,
     CHILD_SEAT_PRICE, TRAILER_PRICE, PLACES, HUBS, base,
   } = ctx;
@@ -187,6 +187,9 @@ module.exports = function installAssist(ctx) {
   const enc = (s) => encodeURIComponent(s).replace(/%28/g, "(").replace(/%29/g, ")");
   const linkFor = (pu, dro) => SITE + "/?pu=" + enc(pu) + (dro ? "&do=" + enc(dro) : "") + "#book";
   const hourlyLink = (hours, pu) => SITE + "/?hours=" + hours + (pu ? "&pu=" + enc(pu) : "") + "#book";
+  /* the trailer goes with the Luxury Minivan and the Sprinters only (12 Dec 2026) */
+  const canTow = (v) => !TRAILER_VEHICLES || TRAILER_VEHICLES.has(v);
+  const TRAILER_RULE = "The luggage trailer ($" + TRAILER_PRICE + " per leg) is available with the Luxury Minivan and the Mercedes Sprinters only - not with a Sedan, Luxury Sedan, SUV, People Mover or First Class Sedan.";
   /* said on a first class row: the form takes a request for it, never a card payment */
   const REQUEST_ONLY_NOTE = "Request only: our office confirms this car before any payment. The booking form sends a request for it; there is no card payment online for this class.";
   const LINK_NOTE = "The link fills in the places only. The traveller chooses the vehicle, the date and the time on the form, and can pay there or request the booking without paying.";
@@ -224,17 +227,19 @@ module.exports = function installAssist(ctx) {
     const cs = i.child_seats == null || i.child_seats === "" ? 0 : whole(i.child_seats);
     if (!Number.isInteger(cs) || cs < 0 || cs > 3) return { ok: false, reason: "bad_child_seats", message: "Up to 3 child seats can be booked online; more than that, " + CONTACT };
     const withTrailer = i.trailer === true, isReturnTrip = i.return_trip === true;
-    const extrasAud = (cs * CHILD_SEAT_PRICE + (withTrailer ? TRAILER_PRICE : 0)) * (isReturnTrip ? 2 : 1);
-    const totalFor = (f) => (isReturnTrip ? returnTransfer(f) : f) + extrasAud;
+    /* the trailer is added only to the vehicles that take one */
+    const extrasFor = (v) => (cs * CHILD_SEAT_PRICE + (withTrailer && canTow(v) ? TRAILER_PRICE : 0)) * (isReturnTrip ? 2 : 1);
+    const totalFor = (f, v) => (isReturnTrip ? returnTransfer(f) : f) + extrasFor(v);
     const byRoad = !isHub(pu) && !isHub(dro);
     if (byRoad && !allow("q:" + meta.caller, 40, HOUR)) return BUSY;
     const t = await priceTrip(pu, dro, i.pickup_address, i.dropoff_address);
     if (t.error) return Object.assign({ ok: false, pickup: pu, dropoff: dro }, t.error);
     const vehicles = VEHICLES.map((v, k) => {
       const f = t.fares[k];
-      const row = { vehicle: v, seats: SEATS[k], bags: BAGS[k], one_way_aud: f == null ? null : f, return_aud: f == null ? null : returnTransfer(f), total_aud: f == null ? null : totalFor(f) };
+      const row = { vehicle: v, seats: SEATS[k], bags: BAGS[k], one_way_aud: f == null ? null : f, return_aud: f == null ? null : returnTransfer(f), total_aud: f == null ? null : totalFor(f, v) };
       if (p.n) row.fits_the_group = SEATS[k] >= p.n;
       if (f == null) row.note = "quoted by hand for this trip";
+      if (withTrailer && !canTow(v)) row.trailer = "No trailer with this vehicle - total_aud is without one.";
       if (REQUEST_ONLY && REQUEST_ONLY.has(v)) row.booking = REQUEST_ONLY_NOTE;
       return row;
     });
@@ -245,13 +250,13 @@ module.exports = function installAssist(ctx) {
       vehicles,
       return_trip: `Both legs booked together are ${Math.round(RETURN_DISCOUNT * 100)}% off the pair (return_aud is the total for both legs).`,
       extras: { child_seat_aud_each_per_leg: CHILD_SEAT_PRICE, luggage_trailer_aud_per_leg: TRAILER_PRICE },
-      total_aud_is_for: (isReturnTrip ? "both legs of a return trip" : "one way") + (cs ? ", " + cs + " child seat" + (cs > 1 ? "s" : "") : "") + (withTrailer ? ", luggage trailer" : "") + ". This is the figure to tell the traveller and to send as quoted_total_aud.",
-      luggage: "fits_the_group counts seats only. Compare the group's bags with each vehicle's bags; a luggage trailer is $" + TRAILER_PRICE + " per leg.",
+      total_aud_is_for: (isReturnTrip ? "both legs of a return trip" : "one way") + (cs ? ", " + cs + " child seat" + (cs > 1 ? "s" : "") : "") + (withTrailer ? ", luggage trailer on the vehicles that take one" : "") + ". This is the figure to tell the traveller and to send as quoted_total_aud.",
+      luggage: "fits_the_group counts seats only. Compare the group's bags with each vehicle's bags. " + TRAILER_RULE,
       booking_link: linkFor(pu, dro),
       book: "The traveller can book on booking_link (the form opens with both places filled in). Online bookings need " + MIN_LEAD_HOURS + " hours' notice.",
     };
     if (t.km != null) { out.road_km = t.km; if (t.minutes != null) out.typical_minutes = t.minutes; }
-    if (best) out.smallest_vehicle_that_fits = { vehicle: best.vehicle, one_way_aud: best.one_way_aud, return_aud: best.return_aud, total_aud: best.total_aud };
+    if (best) { out.smallest_vehicle_that_fits = { vehicle: best.vehicle, one_way_aud: best.one_way_aud, return_aud: best.return_aud, total_aud: best.total_aud }; if (best.trailer) out.smallest_vehicle_that_fits.trailer = best.trailer; }
     else if (p.n) out.note = "No single vehicle with an online price seats " + p.n + ". " + CONTACT;
     return out;
   }
@@ -329,6 +334,7 @@ module.exports = function installAssist(ctx) {
     const seats = i.child_seats == null || i.child_seats === "" ? 0 : whole(i.child_seats);
     if (!Number.isInteger(seats) || seats < 0 || seats > 3) return need("bad_child_seats", "Up to 3 child seats can be booked online; more than that, " + CONTACT, "child_seats");
     const trailer = i.trailer === true;
+    if (trailer && !canTow(VEHICLES[vi])) return need("trailer_not_available", TRAILER_RULE + " Choose one of those vehicles, or book without the trailer.", "trailer");
     const rDate = txt(i.return_date, 10), rTime = txt(i.return_time, 5);
     let ret = null;
     if (rDate || rTime) {
@@ -414,7 +420,7 @@ module.exports = function installAssist(ctx) {
         pickup_address: { type: "string", description: "Optional street address or hotel at the pick-up, used only to measure a suburb-to-suburb trip more exactly." },
         dropoff_address: { type: "string", description: "Optional street address or hotel at the drop-off, used the same way." },
         child_seats: { type: "integer", minimum: 0, maximum: 3, description: "Child or baby seats wanted, to include them in total_aud." },
-        trailer: { type: "boolean", description: "true to include a luggage trailer in total_aud." },
+        trailer: { type: "boolean", description: "true to include a luggage trailer in total_aud. Luxury Minivan and Mercedes Sprinters only; the other vehicles are priced without one." },
         return_trip: { type: "boolean", description: "true to make total_aud the price of both legs booked together." },
       }, required: ["pickup", "dropoff"], additionalProperties: false } },
     { name: "quote_hourly_hire",
@@ -445,7 +451,7 @@ module.exports = function installAssist(ctx) {
         dropoff_address: { type: "string", description: "Street and number or hotel name at the drop-off. Required unless the drop-off is an airport or the cruise terminal." },
         flight: { type: "string", description: "Flight number for an airport pick-up, so the flight is tracked." },
         child_seats: { type: "integer", minimum: 0, maximum: 3, description: "Child or baby seats, $" + CHILD_SEAT_PRICE + " each per leg." },
-        trailer: { type: "boolean", description: "Luggage trailer, $" + TRAILER_PRICE + " per leg." },
+        trailer: { type: "boolean", description: "Luggage trailer, $" + TRAILER_PRICE + " per leg. Luxury Minivan and Mercedes Sprinters only." },
         return_date: { type: "string", description: "For a return trip: the return date, YYYY-MM-DD." }, return_time: { type: "string", description: "The return pick-up time, HH:MM." }, return_flight: { type: "string" },
         notes: { type: "string", description: "Anything the chauffeur should know: bags, surfboards, the children's ages for child seats, how the traveller will pay." },
         quoted_total_aud: { type: "number", description: "Always send this: the total_aud the traveller agreed to. If it is not our total, nothing is lodged and the correct total is returned." },
