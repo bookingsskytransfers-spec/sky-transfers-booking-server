@@ -216,6 +216,13 @@ const includedForHire = (b) => [
 ];
 const CHILD_SEAT_PRICE = 15; // per seat, AUD
 const TRAILER_PRICE = 30;    // luggage trailer, AUD
+/* The trailer goes behind the Luxury Minivan and the Sprinters only (Aman,
+   12 Dec 2026) - not a sedan, SUV, People Mover or first class car. The website
+   does not offer it with those; a booking that asks for it anyway is refused,
+   never quietly priced without it. The office's own booking forms are free. */
+const TRAILER_VEHICLES = new Set(["Luxury Minivan", "Mercedes Sprinter 10-Seater", "Mercedes Sprinter 14-Seater", "Mercedes Sprinter 18-Seater"]);
+const trailerAllowed = (v) => TRAILER_VEHICLES.has(VEHICLE_ALIASES[v] || v);
+const TRAILER_ERROR = "The luggage trailer is available with the Luxury Minivan and the Mercedes Sprinters only. Please choose one of those vehicles, or book without the trailer.";
 
 /* The fare for a booking of either kind. A point-to-point booking carries
    b.p2p with the two endpoints the page had priced; the module that prices
@@ -973,6 +980,7 @@ app.post("/request-booking", async (req, res) => {
     if (leadTimeShortfall(b.date, b.time) !== null) return res.status(400).json({ error: LEAD_TIME_ERROR });
     const seats = Math.min(Math.max(parseInt(b.childSeats, 10) || 0, 0), 3);
     const trailer = b.trailer === true || b.trailer === "true";
+    if (trailer && !trailerAllowed(b.vehicle)) return res.status(400).json({ error: TRAILER_ERROR });
     const ret = returnLeg(b);
     const retErr = returnProblem(b, ret);
     if (retErr) return res.status(400).json({ error: retErr });
@@ -1163,6 +1171,7 @@ app.post("/create-checkout", async (req, res) => {
     }
     const seats = Math.min(Math.max(parseInt(b.childSeats, 10) || 0, 0), 3);
     const trailer = b.trailer === true || b.trailer === "true";
+    if (trailer && !trailerAllowed(b.vehicle)) return res.status(400).json({ error: TRAILER_ERROR });
     const ret = returnLeg(b);
     const retErr = returnProblem(b, ret);
     if (retErr) return res.status(400).json({ error: retErr });
@@ -1517,6 +1526,7 @@ portal = require("./agent-portal")({
   /* Request-only classes are hidden from agencies and the booking API (Aman, 12 Dec 2026):
      an agent booking is confirmed on the spot, and a first class car is confirmed by the office first. */
   isRequestOnly: (v) => REQUEST_ONLY.has(VEHICLE_ALIASES[v] || v),
+  trailerAllowed,
   /* agents and the booking API keep six hours' notice (see MIN_LEAD_HOURS) */
   leadTimeShortfall: (d, t) => leadTimeShortfall(d, t, AGENT_LEAD_HOURS), LEAD_TIME_ERROR: leadTimeErrorFor(AGENT_LEAD_HOURS),
   makeRef, bookingSummary, mailer, BOOKINGS_EMAIL,
@@ -1647,7 +1657,7 @@ try {
    assistants are built on top of app.locals.assist. Wrapped like the rest. */
 try {
   app.locals.assist = require("./assist-tools")({
-    VEHICLES, VEHICLE_ALIASES, REQUEST_ONLY, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
+    VEHICLES, VEHICLE_ALIASES, REQUEST_ONLY, TRAILER_VEHICLES, HOURLY_RATES, HOURLY_MIN_HOURS, HOURLY_MAX_HOURS,
     computeFare, leadTimeShortfall, MIN_LEAD_HOURS, returnTransfer, RETURN_DISCOUNT,
     CHILD_SEAT_PRICE, TRAILER_PRICE, PLACES: AGENT_PLACES, HUBS: [OOL, BNE, CRUISE],
     base: () => "http://127.0.0.1:" + httpServer.address().port,
