@@ -2376,6 +2376,16 @@ button{font:600 16px/1 inherit;padding:16px 26px;border:0;border-radius:9px;curs
        payment with another are two different trips, never one reference.
        Stored values are already trimmed (saveWebBooking). */
     const rr = q.returnRoute && q.returnRoute.differs ? q.returnRoute : null;
+    /* One-way or return (14 Dec 2026): a one-way payment must never take the
+       reference of a return request, nor a return payment a one-way's. The
+       return's date and time must match as well: saveWebBooking's ON CONFLICT
+       never rewrites return_date / return_time (nor the outbound fields), and
+       an unpaid row keeps the larger total (GREATEST), so a reused row whose
+       return leg differs would go on describing a trip nobody paid for - and
+       the webhook back-fills a missing return from that row. A caller that
+       names no return date is asking about a one-way. */
+    const retDate = String(q.returnDate || "").trim();
+    if (retDate && !/^\d{4}-\d{2}-\d{2}$/.test(retDate)) return null;
     const low = (v) => String(v == null ? "" : v).trim().toLowerCase();
     const { rows } = await pool.query(
       `SELECT ref FROM web_bookings
@@ -2389,12 +2399,16 @@ button{font:600 16px/1 inherit;padding:16px 26px;border:0;border-radius:9px;curs
           AND lower(COALESCE(return_dropoff, '')) = $8
           AND lower(COALESCE(return_pu_address, '')) = $9
           AND lower(COALESCE(return_do_address, '')) = $10
+          AND (($11::date IS NULL AND return_date IS NULL)
+               OR (return_date = $11::date AND COALESCE(return_time, '') = $12))
           AND created_at > now() - interval '60 days'
         ORDER BY created_at DESC LIMIT 1`,
       /* $6: a request-only car (First Class Sedan) keeps its own reference - a card
          payment for another vehicle on the same trip must never mark it paid */
       [q.email, q.pickup || null, q.dropoff || null, date, q.time || "", VEHICLES.filter(requestOnly),
-       rr ? low(rr.pickup) : "", rr ? low(rr.dropoff) : "", rr ? low(rr.pickupAddress) : "", rr ? low(rr.dropoffAddress) : ""]);
+       rr ? low(rr.pickup) : "", rr ? low(rr.dropoff) : "", rr ? low(rr.pickupAddress) : "", rr ? low(rr.dropoffAddress) : "",
+       /* $12: stored trimmed, NULL when blank (saveWebBooking) */
+       retDate || null, retDate ? String(q.returnTime || "").trim() : ""]);
     return rows[0] ? rows[0].ref : null;
   }
 
