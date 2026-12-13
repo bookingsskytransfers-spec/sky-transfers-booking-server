@@ -1334,6 +1334,8 @@ app.post("/create-checkout", async (req, res) => {
         email: b.email, pickup: b.pickup, dropoff: b.dropoff, date: b.date, time: b.time,
         /* a changed return route is a different trip: never the old reference */
         returnRoute: ret && ret.differs ? ret : null,
+        /* nor is a one-way against a return, or another return date or time */
+        returnDate: ret ? ret.date : "", returnTime: ret ? ret.time : "",
       }).catch((e) => { console.error("ref reuse lookup failed:", e.message); return null; });
     }
     if (!ref) ref = makeRef(b.date);
@@ -1624,10 +1626,32 @@ app.post("/stripe-webhook", async (req, res) => {
          (an ordinary booking, or one made before the route existed) the stored
          row says where the return leg goes; its route is NULL for the reverse. */
       const legacyRoute = !("return_pickup" in m) && !("return_dropoff" in m);
+      /* The website's own checkout always says what it sold (trip_type, and a
+         return_date only for a return), so its silence on the return means a
+         one-way (14 Dec 2026). Office links carry no trip_type and are
+         back-filled from the row as before. */
+      const tripStated = typeof m.trip_type === "string" && m.trip_type !== "";
       let rowSplit = null;
       if ((!b.returnDate || legacyRoute) && b.ref && portal && typeof portal.getWebBooking === "function") {
         const row = await portal.getWebBooking(b.ref).catch(() => null);
-        if (!b.returnDate) {
+        /* A one-way checkout carrying the reference of a stored RETURN, or a
+           return checkout carrying a stored one-way's (a session started before
+           findOpenWebBooking told the two apart), is not that booking: the row
+           would keep its own return leg (or lack of one) and its larger total,
+           because saveWebBooking never rewrites them. It gets a reference of its
+           own, so a one-way is never turned into a RETURN and a paid return is
+           never filed as a one-way. Taken from the payment, so a webhook Stripe
+           sends again lands on the same row. */
+        const foreignRow = !!(tripStated && row && (b.returnDate ? !row.return_date_text : row.return_date_text));
+        if (foreignRow) {
+          const was = b.ref, seed = b.paymentIntent || sess.id || "";
+          if (seed) {
+            const CH = "ABCDEFGHJKMNPQRSTUVWXYZ23456789", h = require("crypto").createHash("sha256").update(String(seed)).digest();
+            b.ref = makeRef(b.date).slice(0, -4) + [0, 1, 2, 3].map((i) => CH[h[i] % CH.length]).join("");
+          } else b.ref = makeRef(b.date);
+          console.log((b.returnDate ? "return" : "one-way") + " payment on a " + (b.returnDate ? "one-way" : "return") + "'s reference:", was, "- recorded as", b.ref);
+        }
+        if (!b.returnDate && !foreignRow) {
           if (row && row.return_date_text) {
             b.returnDate = row.return_date_text;
             b.returnTime = row.return_time || "";
@@ -1640,7 +1664,7 @@ app.post("/stripe-webhook", async (req, res) => {
             b.dropoffAddress = row.do_address || "";
           }
         }
-        if (legacyRoute && row && b.returnDate && (row.return_pickup || row.return_dropoff)) {
+        if (legacyRoute && row && !foreignRow && b.returnDate && (row.return_pickup || row.return_dropoff)) {
           b.returnPickup = row.return_pickup || "";
           b.returnDropoff = row.return_dropoff || "";
           b.returnPickupAddress = row.return_pu_address || "";
