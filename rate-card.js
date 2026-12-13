@@ -45,6 +45,8 @@ const VEHICLES = Object.keys(VEH);
 const FESTIVE = 25;
 const FESTIVE_DAYS = ["12-25", "12-26", "01-01"];
 const CANCEL = { freeHours: 12, halfHours: 6 };
+const MIXED_RETURN = "One leg of this return is on your rate card and the other isn't, so they can't go in one booking - book the return as its own trip.";
+const OFF_CARD_RETURN = "A return from a different address can only be booked when both legs are on your rate card - book the return as its own trip.";
 const CLOSED_TEXT = "Changes close 12 hours before pick-up. Inside 12 hours a cancellation is charged at 50% of the fare, " +
   "and inside 6 hours (or a no-show) at 100%. Call +61 481 437 772 to change anything now.";
 
@@ -138,6 +140,25 @@ module.exports = function rateCard(opts) {
         (v) => { const b = base(HOURLY, v); return b == null ? null : [leg(b * q.hours, q.date, q.time, false)]; });
     }
     const r = routeOf(q.pickup, q.dropoff);
+    /* A return from a different address (Aman, 13 Dec 2026), q.retRoute
+       {pickup, dropoff}: each leg at its own card route price - its own
+       Luxury Minivan price and its own festive surcharge by that leg's date -
+       still no return discount. Either leg off the card (one or both):
+       refused - "book the return as its own trip". Without q.retRoute nothing
+       below changes. */
+    const rq = q.isReturn && q.retRoute && (q.retRoute.pickup || q.retRoute.dropoff) ? q.retRoute : null;
+    if (rq) {
+      const rr = routeOf(rq.pickup, rq.dropoff);
+      /* Aman's rule: if either leg is not on the card, refuse - neither leg
+         on it included (never website fares for one of these) */
+      if (!r && !rr) return { error: OFF_CARD_RETURN };
+      if (!r || !rr) return { error: MIXED_RETURN };
+      return out(r.id, `${r.label}; return ${rr.label}`, "return", 2, null, (v) => {
+        const b = base(r.p, v, r), b2 = base(rr.p, v, rr);
+        if (b == null || b2 == null) return null;
+        return [leg(b, q.date, q.time, true), leg(b2, retDate || q.date, retTime || q.time, true)];
+      }, { retId: rr.id, retLabel: rr.label, retDiffers: true });
+    }
     if (!r) return null;
     return out(r.id, r.label, q.isReturn ? "return" : "oneway", q.isReturn ? 2 : 1, null, (v) => {
       const b = base(r.p, v, r); if (b == null) return null;
@@ -173,6 +194,10 @@ module.exports = function rateCard(opts) {
         `Baby/child seats: ${seats} ($15 each${legs > 1 ? ", each leg" : ""})`,
         `Luggage trailer: ${trailer ? `YES (+$30${legs > 1 ? " each leg" : ""})` : "No"}`,
         ...(ret ? [`Trip: RETURN`, `Return date: ${ret.date}`, `Return pick-up time: ${ret.time}`, `Return flight: ${ret.flight || "-"}`,
+          /* a return from a different address (13 Dec 2026) - only then */
+          ...(ret.differs && c.kind === "return" ? [`Return route: ${ret.pickup} to ${ret.dropoff}`,
+            ...(ret.pickupAddress ? [`Return pick-up address: ${ret.pickupAddress}`] : []),
+            ...(ret.dropoffAddress ? [`Return drop-off address: ${ret.dropoffAddress}`] : [])] : []),
           c.kind === "park" ? `Return fare: included in the $${v.total} above` : `Return fare: $${v.legs[1] ? v.legs[1].amount : v.legs[0].amount} (rate card - no return discount; $${v.total} for both legs)`] : []),
         `TOTAL: $${total} AUD (GST incl.)`,
         ``,
@@ -205,7 +230,7 @@ module.exports = function rateCard(opts) {
     };
   }
 
-  return { quote, summary, publicCard, routeOf, surchargeOf, SERVICE, VEHICLES, MINIBUS, CANCEL, CLOSED_TEXT };
+  return { quote, summary, publicCard, routeOf, surchargeOf, SERVICE, VEHICLES, MINIBUS, CANCEL, CLOSED_TEXT, MIXED_RETURN, OFF_CARD_RETURN };
 };
 module.exports.MINIBUS = MINIBUS;
 module.exports.CANCEL = CANCEL;

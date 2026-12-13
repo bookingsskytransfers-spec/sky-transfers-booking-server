@@ -199,7 +199,9 @@ module.exports = function installBilling(ctx) {
   function describeJob(r) {
     const hourly = r.hire_hours && (!r.dropoff || r.dropoff === "As directed");
     const route = hourly ? `${r.hire_hours} h as directed from ${r.pickup}` : `${r.pickup} to ${r.dropoff}`;
-    const parts = [route + (r.rd ? `, return ${nice(r.rd)} ${r.rt || ""}`.trimEnd() : "")];
+    /* a return from a different address names its own route (13 Dec 2026) */
+    const retRoute = r.rd && (r.rpu || r.rdo) ? ` (${r.rpu || r.dropoff} to ${r.rdo || r.pickup})` : "";
+    const parts = [route + (r.rd ? `, return ${nice(r.rd)} ${r.rt || ""}`.trimEnd() + retRoute : "")];
     if (r.vehicle) parts.push(r.vehicle);
     if (r.pax) parts.push(r.pax + " pax");
     if (r.passenger_name) parts.push(r.passenger_name);
@@ -247,6 +249,24 @@ module.exports = function installBilling(ctx) {
       childSeats: r.child_seats || 0, trailer: !!r.trailer, actual: times(leg("out")),
     };
     if (r.rd) det.ret = { date: r.rd, time: r.rt || "", flight: r.rflight || "", actual: times(leg("ret")) };
+    /* A return from a different address (13 Dec 2026): its own two ends and
+       street address, frozen with the rest. Absent - as on every invoice
+       issued before - the return is the outbound reversed. */
+    if (r.rd && (r.rpu || r.rdo || r.raddr)) {
+      det.ret.pickup = r.rpu || r.dropoff || "";
+      det.ret.dropoff = r.rdo || r.pickup || "";
+      det.ret.address = r.raddr || "";
+      /* No return street given: the rule of ops.js returnEndsOfRow - the
+         outbound street carries over only to a return end that is the same
+         place as the outbound end it belongs to, never onto a new place. */
+      if (!det.ret.address && r.address) {
+        const same = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+        const puHub = HUB_RE.test(r.pickup || ""), doHub = HUB_RE.test(r.dropoff || "");
+        const outPu = r.hire_hours || (!puHub && doHub) ? r.address : "", outDo = !r.hire_hours && puHub && !doHub ? r.address : "";
+        if (outDo && same(det.ret.pickup, r.dropoff)) { det.ret.address = outDo; det.ret.addressEnd = "pickup"; }
+        else if (outPu && same(det.ret.dropoff, r.pickup)) { det.ret.address = outPu; det.ret.addressEnd = "dropoff"; }
+      }
+    }
     return det;
   }
 
@@ -271,7 +291,8 @@ module.exports = function installBilling(ctx) {
       rows = (await pool.query(
         `SELECT ref, client_ref AS account_ref, pickup, dropoff, vehicle, to_char(pickup_date, 'YYYY-MM-DD') AS d, pickup_time AS t,
                 to_char(return_date, 'YYYY-MM-DD') AS rd, return_time AS rt, return_flight AS rflight, hire_hours,
-                passenger_name, pax, flight, address, stops, child_seats, trailer, total_cents AS cents, status, cancel_fee_pct
+                passenger_name, pax, flight, address, stops, child_seats, trailer, total_cents AS cents, status, cancel_fee_pct,
+                return_pickup AS rpu, return_dropoff AS rdo, return_address AS raddr
            FROM agent_bookings WHERE status <> 'cancelled' AND agent_code = $1 AND pickup_date >= $2 AND pickup_date <= $3`,
         [ag.code, from, to])).rows;
       party = { type: "agent", key: ag.code, name: ag.name, email: ag.email, contact: null, abn: null, address: null, phone: null, terms: 14 };
@@ -486,10 +507,19 @@ module.exports = function installBilling(ctx) {
         if (d.ret) svc.push(["Return trip - both legs", "m"]);
         const out = [[[`${ddmmyy(ln.date)} ${d.time}`.trim()]].concat(timesOf(d.actual)), [[d.passenger + pax]], refCell, pu, dr, svc, [[dollars(ln.amount_cents), "b"]]];
         const rows = [out];
-        if (d.ret) {
-          const rpu = [[d.dropoff]], rdr = [[d.pickup]];
+        let rpu = null, rdr = null;
+        if (d.ret && d.ret.pickup) {
+          /* a return from a different address: its own ends; the flight under
+             the airport it flies from or to, the address at the other end */
+          rpu = [[d.ret.pickup]]; rdr = [[d.ret.dropoff]];
+          if (d.ret.flight) (HUB_RE.test(d.ret.dropoff) ? rdr : rpu).push([`Flight ${d.ret.flight}`, "m"]);
+          if (d.ret.address) (d.ret.addressEnd ? (d.ret.addressEnd === "dropoff" ? rdr : rpu) : (HUB_RE.test(d.ret.pickup) ? rdr : rpu)).push([d.ret.address, "m"]);
+        } else if (d.ret) {
+          rpu = [[d.dropoff]]; rdr = [[d.pickup]];
           if (d.ret.flight) (HUB_RE.test(d.pickup) ? rdr : rpu).push([`Flight ${d.ret.flight}`, "m"]);
           if (d.address) (d.addressEnd === "dropoff" ? rpu : rdr).push([d.address, "m"]);
+        }
+        if (d.ret) {
           rows.push([[[`${ddmmyy(d.ret.date)} ${d.ret.time}`.trim()]].concat(timesOf(d.ret.actual)), [[d.passenger + pax]], [["Return leg", "m"]],
             rpu, rdr, [["Return leg of the trip above", "m"]], [["Incl.", "m"]]]);
         }
@@ -1363,6 +1393,11 @@ module.exports = function installBilling(ctx) {
         /* commission follows the amount at the booking's own rate (0 on the rate card) */
         const comm = ag.status === "late_cancel" ? 0 : Math.round(amt * Number(ag.commission_pct || 0) / 100);
         await pool.query(`UPDATE agent_bookings SET total_cents = $2, commission_cents = $3, updated_at = now() WHERE ref = $1`, [ref, amt, comm]);
+        /* a return from a different address keeps its legs' split of the new amount */
+        if (ag.return_cents != null && ag.total_cents > 0) {
+          await pool.query(`UPDATE agent_bookings SET return_cents = $2 WHERE ref = $1`, [ref, Math.round(amt * ag.return_cents / ag.total_cents)])
+            .catch((e) => console.error("agent return share:", e.message));
+        }
         /* a card payment link made for the old amount must not stay payable */
         if (ag.pay_link_id && Number(ag.pay_link_cents) !== amt) {
           if (stripe) await stripe.paymentLinks.update(ag.pay_link_id, { active: false, inactive_message: "This booking's price has changed - ask your travel agent for the new link." })

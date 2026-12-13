@@ -25,7 +25,10 @@ module.exports = function installAgentPortal(ctx) {
        is byte-for-byte what the site would have sent. */
     bookingPdf, bookingEmailHtml, guestAttachments, fareForBooking, returnLeg, HUB_NAMES,
     hourlyHours, normaliseAddresses, COMPANY, isRequestOnly, trailerAllowed,
+    RETURN_QUOTE_ERROR, returnFareFor,
   } = ctx;
+  /* a return leg that can't be priced here (13 Dec 2026): quoted by hand */
+  const RETURN_MANUAL = RETURN_QUOTE_ERROR || "This return route or vehicle needs a manual quote — please email or call us, or book the return as its own trip.";
   /* Request-only classes (First Class Sedan, 12 Dec 2026): the office confirms the
      car before anyone pays, and an agent booking is confirmed on the spot - so
      agencies and the booking API neither see nor book them. The office, booking
@@ -208,6 +211,14 @@ module.exports = function installAgentPortal(ctx) {
       ALTER TABLE agents ADD COLUMN IF NOT EXISTS keeper_checked BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS rate_card      TEXT;
       ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS cancel_fee_pct INTEGER;
+      -- a return from a different address (13 Dec 2026). NULL is the reverse of
+      -- the outbound, exactly as before; set only when the return differs.
+      -- return_address: the return leg's street address (as address is the
+      -- outbound's); return_cents: the return leg's share of total_cents (NULL = half).
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_pickup  TEXT;
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_dropoff TEXT;
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_address TEXT;
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_cents   INTEGER;
       CREATE INDEX IF NOT EXISTS agent_bookings_by_agent
         ON agent_bookings (agent_code, created_at DESC);
       CREATE INDEX IF NOT EXISTS agent_bookings_by_tour ON agent_bookings (tour_ref);
@@ -279,6 +290,14 @@ module.exports = function installAgentPortal(ctx) {
       -- paid another way (23 Oct 2026): how the office was paid, when the
       -- whole fare came in outside Stripe - a bank transfer, cash
       ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS paid_note        TEXT;
+      -- a return from a different address (13 Dec 2026). NULL is the reverse of
+      -- the outbound, exactly as before; set only when the return differs.
+      -- return_cents: the return leg's share of total_cents (NULL = half).
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_pickup     TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_dropoff    TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_pu_address TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_do_address TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_cents      INTEGER;
       CREATE INDEX IF NOT EXISTS web_bookings_recent ON web_bookings (created_at DESC);
       CREATE INDEX IF NOT EXISTS web_bookings_status ON web_bookings (status, created_at DESC);
     `);
@@ -663,14 +682,105 @@ module.exports = function installAgentPortal(ctx) {
   const withStops = (b, r) => ({ ...b, stops: r.stops, stopsExtra: r.stopsExtra, stopsKm: r.stopsKm });
   /* The same rules the website enforces on a return leg. */
   function returnTripOf(b, hours) {
-    if (hours) return { ret: null };
+    if (hours) return b.returnPickup && b.returnDate ? { error: RET_HOURLY } : { ret: null };
     const ret = typeof returnLeg === "function" ? returnLeg(b) : null;
     if (!ret) return { ret: null };
     if (!/^\d{4}-\d{2}-\d{2}$/.test(ret.date) || !/^\d{1,2}:\d{2}/.test(ret.time)) return { error: "Please give both a date and a time for the return trip." };
     if (ret.date < b.date || (ret.date === b.date && ret.time <= b.time)) return { error: "The return trip has to be after the outbound one." };
     if (tooSoon(ret.date, ret.time)) return { error: soonError() };
+    if (ret.differs) { const e = retRouteProblem(ret); if (e) return { error: e }; }
     return { ret };
   }
+
+  /* ---- a return from a different address (Aman, 13 Dec 2026) -----------
+     Optional. The page sends returnPickup / returnDropoff (place names from
+     the same list as pickup and dropoff), returnAddress (the return leg's
+     exact address, as `address` is the outbound's) and ends.retPickup /
+     ends.retDropoff ({suburb, address, lat, lng}, to price the return leg by
+     distance). returnPickupAddress / returnDropoffAddress are taken as well.
+     Absent, or just the reverse of the outbound typed out again, it IS the
+     reverse, exactly as before: nothing is priced again, stored or printed. */
+  const RET_HOURLY = "A return from a different address can't be added to hourly hire. Please book the return as its own trip.";
+  const RET_PRODUCT = "Rate card packages, theme park returns and charters come back the same way - book a return from a different address as its own trip.";
+  const RET_IX = "Interstate returns come back the same way - book a return from a different address as its own trip.";
+  const RET_KEYS = ["returnPickup", "returnDropoff", "returnAddress", "returnPickupAddress", "returnDropoffAddress", "returnP2p", "returnKm"];
+  const sameTx = (a, b) => String(a == null ? "" : a).trim().toLowerCase() === String(b == null ? "" : b).trim().toLowerCase();
+  const tidy = (v, n) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, n);
+  const hubPlace = (p) => AGENT_HUBS.has(String(p || "").trim());
+  function dropReturnRoute(b) {
+    RET_KEYS.forEach((k) => { if (k in b) delete b[k]; });
+    if (b.ends && typeof b.ends === "object" && ("retPickup" in b.ends || "retDropoff" in b.ends)) {
+      b.ends = { ...b.ends }; delete b.ends.retPickup; delete b.ends.retDropoff;
+    }
+    return null;
+  }
+  /* Tidies the return route on b, in place, after b.pickup / b.dropoff are
+     final. Returns null (and removes every return-route field) when there is
+     no different route, else {pickup, dropoff, pickupAddress, dropoffAddress,
+     address}: the resolved ends from returnLeg and the one street line kept
+     in return_address. */
+  function agentReturnRoute(b) {
+    const rpu = tidy(b.returnPickup, 120), rdo = tidy(b.returnDropoff, 120);
+    let raddr = tidy(b.returnAddress, 300);
+    let rpuA = tidy(b.returnPickupAddress, 300), rdoA = tidy(b.returnDropoffAddress, 300);
+    if (!rpu && !rdo && !raddr && !rpuA && !rdoA) return dropReturnRoute(b);
+    const pickup = rpu || String(b.dropoff || ""), dropoff = rdo || String(b.pickup || "");
+    /* the outbound's own exact address on a return the same way round is the
+       reverse - and so is that address with its two ends swapped round, which
+       is what the page fills in for a point-to-point trip ("From <drop-off
+       street> to <pick-up street>" against the outbound's "From A to B") */
+    const fromTo = (s) => { const m = /^From (.+) to (.+)$/i.exec(String(s || "")); return m ? [m[1].trim(), m[2].trim()] : null; };
+    const outFT = fromTo(tidy(b.address, 300)), retFT = fromTo(raddr);
+    if (raddr && sameTx(pickup, b.dropoff) && sameTx(dropoff, b.pickup) &&
+        (sameTx(raddr, b.address) || (outFT && retFT && sameTx(retFT[0], outFT[1]) && sameTx(retFT[1], outFT[0])))) raddr = "";
+    /* one line, like the outbound's: it belongs to the end that is not an
+       airport; "From X to Y" with neither end an airport is both ends' streets */
+    if (raddr && !rpuA && !rdoA) {
+      if (retFT && !hubPlace(pickup) && !hubPlace(dropoff)) { rpuA = retFT[0]; rdoA = retFT[1]; }
+      else if (hubPlace(pickup) && !hubPlace(dropoff)) rdoA = raddr;
+      else rpuA = raddr;
+    }
+    const probe = { ...b, returnDate: "2000-01-01", returnPickup: rpu, returnDropoff: rdo, returnPickupAddress: rpuA, returnDropoffAddress: rdoA };
+    const ret = typeof returnLeg === "function" ? returnLeg(probe) : null;
+    if (!ret || !ret.differs) return dropReturnRoute(b);
+    b.returnPickup = ret.pickup; b.returnDropoff = ret.dropoff;
+    b.returnPickupAddress = rpuA; b.returnDropoffAddress = rdoA;
+    delete b.returnP2p; delete b.returnKm;
+    const keep = raddr || [rpuA && !hubPlace(ret.pickup) ? rpuA : "", rdoA && !hubPlace(ret.dropoff) ? rdoA : ""].filter(Boolean).join(" to ");
+    b.returnAddress = keep;
+    /* the ends to price the return leg by distance: what the page picked for
+       that place, else the outbound's end when it is the same place */
+    const ends = b.ends && typeof b.ends === "object" ? { ...b.ends } : {};
+    const pick = (o, name, sameAs, outEnd) => {
+      if (o && typeof o === "object" && sameTx(o.suburb, name)) return endOf(o, name);
+      if (sameTx(name, sameAs) && outEnd && typeof outEnd === "object" && (!outEnd.suburb || sameTx(outEnd.suburb, name))) return endOf(outEnd, name);
+      return endOf(null, name);
+    };
+    ends.retPickup = pick(ends.retPickup, ret.pickup, b.dropoff, ends.dropoff);
+    ends.retDropoff = pick(ends.retDropoff, ret.dropoff, b.pickup, ends.pickup);
+    b.ends = ends;
+    return { pickup: ret.pickup, dropoff: ret.dropoff, pickupAddress: ret.pickupAddress, dropoffAddress: ret.dropoffAddress, address: keep };
+  }
+  /* the website's checks on the return leg's own ends (returnProblem) */
+  function retRouteProblem(rr) {
+    if (!rr.pickup || !rr.dropoff) return "Please choose where the return trip starts and ends.";
+    if (sameTx(rr.pickup, rr.dropoff) && (!rr.pickupAddress || !rr.dropoffAddress || sameTx(rr.pickupAddress, rr.dropoffAddress))) {
+      return "The return pick-up and drop-off are the same place.";
+    }
+    return null;
+  }
+  /* the return leg as a one-way trip for agentFare: no stops (outbound only) */
+  function retTripOf(b, rr) {
+    const ends = b.ends && typeof b.ends === "object" ? b.ends : {};
+    return { pickup: rr.pickup, dropoff: rr.dropoff, hours: null, stops: [],
+             pu: endOf(ends.retPickup, rr.pickup), dro: endOf(ends.retDropoff, rr.dropoff) };
+  }
+  /* the stored return route: only when the return differs (NULL = the reverse) */
+  const retColumns = (p) => (p && p.retRoute
+    ? [p.retRoute.pickup, p.retRoute.dropoff, p.retRoute.address || null, p.retRoute.cents != null ? p.retRoute.cents : null]
+    : [null, null, null, null]);
+  /* the return leg's share of the total, by the two legs' one-way prices */
+  const shareOf = (totalCents, outAmt, retAmt) => (outAmt + retAmt > 0 ? Math.round(totalCents * retAmt / (outAmt + retAmt)) : null);
 
   /* A service picked from the rate card fixes one end (and the hours): set
      them before the trip is read, so the rest of the code sees an ordinary
@@ -687,11 +797,13 @@ module.exports = function installAgentPortal(ctx) {
   }
   /* The card's answer for this trip (null: not on the card), with any stops
      priced as the website prices them (the 21-seater as the 14-seat Sprinter). */
-  async function cardQuote(b, t) {
+  async function cardQuote(b, t, rr) {
     const svc = b.service ? card.SERVICE[String(b.service)] : null;
     const isReturn = svc ? svc.kind === "park" : !t.hours && !!(b.returnTrip || b.returnDate);
     const c = card.quote({ service: svc ? svc.id : (b.service || null), pickup: t.pickup, dropoff: t.dropoff, hours: svc ? null : t.hours, isReturn,
-      date: b.date, time: b.time, ret: { date: b.returnDate, time: b.returnTime } });
+      date: b.date, time: b.time, ret: { date: b.returnDate, time: b.returnTime },
+      /* a return from a different address: each leg on its own card route */
+      ...(rr && !svc && !t.hours ? { retRoute: { pickup: rr.pickup, dropoff: rr.dropoff } } : {}) });
     if (!c || c.error || !t.stops.length) return c;
     for (const v of c.vehicles) {
       const r = await agentFare(t, v.vehicle === card.MINIBUS ? "Mercedes Sprinter 14-Seater" : v.vehicle).catch(() => null);
@@ -713,6 +825,9 @@ module.exports = function installAgentPortal(ctx) {
     const q = ixQuoteOf(b);
     if (q.error) return { error: q.error };
     b.pickup = q.ends.pickup; b.dropoff = q.ends.dropoff;
+    /* interstate returns come back the same way (13 Dec 2026) */
+    if (agentReturnRoute(b) && q.legsCount === 2) return { error: RET_IX };
+    dropReturnRoute(b);
     for (const f of ["vehicle", "date", "time", "name", "phone"]) {
       if (!b[f]) return { error: "Please fill in every required field." };
     }
@@ -760,15 +875,22 @@ module.exports = function installAgentPortal(ctx) {
             stopsExtra: 0, surcharge: v.notes, commission: canMoney(req) ? 0 : null })) });
       }
       const body = { ...(req.body || {}) };
-      if (onCard(req.agent)) applyService(body);
+      const svc = onCard(req.agent) ? applyService(body) : null;
       const t = tripOf(body);
+      /* a return from a different address (13 Dec 2026): each leg priced on its own */
+      body.pickup = t.pickup; body.dropoff = t.dropoff;
+      const wantsReturn = !t.hours && !!(svc ? svc.kind === "park" : body.returnTrip);
+      const rr = wantsReturn ? agentReturnRoute(body) : dropReturnRoute(body);
+      if (rr && svc) return res.json({ quotable: false, message: RET_PRODUCT });
+      if (rr) { const e = retRouteProblem(rr); if (e) return res.json({ quotable: false, message: e }); }
       if (onCard(req.agent)) {
-        const c = await cardQuote(body, t);
+        const c = await cardQuote(body, t, rr);
         if (c && c.error) return res.json({ quotable: false, message: c.error });
         if (c) {
           return res.json({ quotable: true, commissionPct: canMoney(req) ? 0 : null, net: true, kind: c.kind, hours: c.hours,
             rateCard: { id: c.id, label: c.label, kind: c.kind }, stops: t.stops.length,
-            vehicles: c.vehicles.map((v) => ({ vehicle: v.vehicle, fare: v.fare, total: v.total + (v.stopsExtra || 0), stopsExtra: v.stopsExtra || 0,
+            vehicles: c.vehicles.map((v) => ({ vehicle: v.vehicle, fare: v.fare, ...(c.retDiffers ? { retFare: v.legs[1].amount } : {}),
+              total: v.total + (v.stopsExtra || 0), stopsExtra: v.stopsExtra || 0,
               surcharge: [...new Set(v.legs.flatMap((l) => l.notes))], commission: canMoney(req) ? 0 : null })) });
         }
         if (body.service) return res.json({ quotable: false, message: "Choose a vehicle from your rate card, or call us." });
@@ -777,19 +899,27 @@ module.exports = function installAgentPortal(ctx) {
       const isReturn = !t.hours && !!body.returnTrip;
       const VL = agentVehicles();
       const fares = await Promise.all(VL.map((v) => agentFare(t, v).catch(() => null)));
+      /* the return leg's own one-way fare per vehicle, only when it differs;
+         a vehicle whose return leg can't be priced here is not offered */
+      const retT = isReturn && rr ? retTripOf(body, rr) : null;
+      const retFares = retT ? await Promise.all(VL.map((v, i) => (fares[i] == null ? null : agentFare(retT, v).catch(() => null)))) : null;
       const out = VL.map((v, i) => {
         const r = fares[i];
         if (r == null) return null;
+        if (retT && retFares[i] == null) return null;
         /* the transfer price for what was asked: one way, both legs (at the
            full fare - agencies earn commission instead of the website's 10%
            return discount, Aman 23 Oct 2026), or the hours - plus any stops -
            before seats and trailer */
         const total = bookingSummary(withStops({ pickup: t.pickup, dropoff: t.dropoff, vehicle: v, hourly: t.hours ? { hours: t.hours } : undefined }, r),
-          r.fare, 0, false, isReturn ? { date: "", time: "", flight: "", noDiscount: true } : null).total;
-        return { vehicle: v, fare: r.fare, total, stopsExtra: r.stopsExtra, commission: canMoney(req) ? commissionOf(total * 100, pct) / 100 : null };
+          r.fare, 0, false, isReturn ? { date: "", time: "", flight: "", noDiscount: true,
+            ...(retT ? { differs: true, pickup: rr.pickup, dropoff: rr.dropoff, fare: retFares[i].fare } : {}) } : null).total;
+        return { vehicle: v, fare: r.fare, ...(retT ? { retFare: retFares[i].fare } : {}), total, stopsExtra: r.stopsExtra,
+                 commission: canMoney(req) ? commissionOf(total * 100, pct) / 100 : null };
       }).filter(Boolean);
       const stopsKm = (fares.find((r) => r && r.stopsKm != null) || {}).stopsKm;
       if (!out.length) {
+        if (retT && fares.some((r) => r != null)) return res.json({ quotable: false, message: RETURN_MANUAL });
         return res.json({ quotable: false, message: "We can't fix a price for that trip online — call +61 481 437 772 and we'll price it for you." });
       }
       res.json({ quotable: true, commissionPct: canMoney(req) ? pct : null, kind: t.hours ? "hourly" : isReturn ? "return" : "oneway", hours: t.hours,
@@ -813,13 +943,16 @@ module.exports = function installAgentPortal(ctx) {
     if (b.service && !svc && onCard(agent)) return { error: "That rate card service isn't on the card any more - choose another, or call us." };
     if (b.service && !onCard(agent)) return { error: "Your agency isn't on the rate card - book it as a normal trip." };
     const t = tripOf(b);
+    b.pickup = t.pickup; b.dropoff = t.dropoff;
+    /* a return from a different address: tidied, or dropped when it is the reverse */
+    const rr = agentReturnRoute(b);
+    if (rr && svc && (b.returnTrip || b.returnDate)) return { error: RET_PRODUCT };
+    if (rr && t.hours && (b.returnTrip || b.returnDate)) return { error: RET_HOURLY };
     if (onCard(agent)) {
-      b.pickup = t.pickup; b.dropoff = t.dropoff;
-      const c = await cardQuote(b, t);
+      const c = await cardQuote(b, t, rr);
       if (c && c.error) return { error: c.error };
       if (c) return cardBooking(b, t, c, svc);
     }
-    b.pickup = t.pickup; b.dropoff = t.dropoff;
     for (const f of ["pickup", "dropoff", "vehicle", "date", "time", "name", "phone"]) {
       if (!b[f]) return { error: "Please fill in every required field." };
     }
@@ -832,22 +965,39 @@ module.exports = function installAgentPortal(ctx) {
     if (tooSoon(b.date, b.time)) return { error: soonError() };
     const r = returnTripOf(b, t.hours);
     if (r.error) return { error: r.error };
+    /* A return from a different address: its own one-way fare, by the same
+       engine as the outbound leg (zone tables, distance to the airport, point
+       to point), with no stops. An ordinary return is not priced again. */
+    if (r.ret && r.ret.differs && rr) {
+      const rp = await agentFare(retTripOf(b, rr), b.vehicle);
+      if (rp == null) return { error: RETURN_MANUAL };
+      r.ret = { ...r.ret, fare: rp.fare };
+    }
     if (r.ret && !returnDiscount) r.ret = { ...r.ret, noDiscount: true };
     const seats = Math.min(Math.max(parseInt(b.childSeats, 10) || 0, 0), 3);
     const trailer = b.trailer === true || b.trailer === "true";
     if (t.hours) b.hourly = { hours: t.hours };
     const s = bookingSummary(withStops({ ...b, email: email || b.agentEmail || BOOKINGS_EMAIL }, priced), fare, seats, trailer, r.ret);
     const totalCents = Math.round(s.total * 100);
+    const differs = !!(r.ret && r.ret.differs && rr);
     return {
       fare, priced, seats, trailer, summary: s, totalCents, ret: r.ret, hours: t.hours, email: email || null,
+      retRoute: differs ? { pickup: r.ret.pickup, dropoff: r.ret.dropoff, address: rr.address || null, cents: shareOf(totalCents, s.outFare, s.retFare) } : null,
       /* the same shape web_bookings and ops.js read: {list, extra, km} */
       stops: priced.stops.length ? JSON.stringify({ list: priced.stops.map((x) => ({ address: x.address, suburb: x.suburb, lat: x.lat, lng: x.lng })),
                                                     extra: priced.stopsExtra, km: priced.stopsKm }) : null,
       clientRef: String(b.clientRef || "").trim().slice(0, 60) || null,
-      ends: t.hours ? JSON.stringify({ pickup: t.pu }) : JSON.stringify({ pickup: t.pu, dropoff: t.dro }),
+      ends: endsJson(b, t, differs),
       commissionCents: commissionOf(totalCents, pct),
       pax: parseInt(b.pax, 10) || 1,
     };
+  }
+  /* the ends JSON: the return leg's ends too when the return differs */
+  function endsJson(b, t, differs) {
+    if (t.hours) return JSON.stringify({ pickup: t.pu });
+    if (!differs) return JSON.stringify({ pickup: t.pu, dropoff: t.dro });
+    const e = b.ends && typeof b.ends === "object" ? b.ends : {};
+    return JSON.stringify({ pickup: t.pu, dropoff: t.dro, retPickup: endOf(e.retPickup, b.returnPickup), retDropoff: endOf(e.retDropoff, b.returnDropoff) });
   }
 
   /* A booking priced from the rate card: the same shape priceBooking
@@ -864,18 +1014,24 @@ module.exports = function installAgentPortal(ctx) {
     const r = returnTripOf(b, t.hours);
     if (r.error) return { error: r.error };
     if (c.legsCount === 2 && !r.ret) return { error: svc && svc.kind === "park" ? "Give the date and time to collect them from the park (the return pick-up)." : "Please give both a date and a time for the return trip." };
+    /* a return from a different address was priced leg by leg on the card */
+    const differs = !!(r.ret && r.ret.differs);
+    if (differs !== !!c.retDiffers) return { error: differs ? RET_PRODUCT : "Please give both a date and a time for the return trip." };
     const seats = Math.min(Math.max(parseInt(b.childSeats, 10) || 0, 0), 3);
     const trailer = b.trailer === true || b.trailer === "true";
     const stopsObj = v.stops && v.stops.length ? { list: v.stops.map((x) => ({ address: x.address, suburb: x.suburb, lat: x.lat, lng: x.lng })), extra: v.stopsExtra, km: v.stopsKm } : null;
     const hours = svc ? (svc.hours || null) : t.hours;
     const sumOf = (bb) => card.summary({ ...bb, email: email || bb.agentEmail || BOOKINGS_EMAIL }, c, v, seats, trailer, r.ret, stopsObj);
     const s = sumOf(b);
+    const totalCents = Math.round(s.total * 100);
     return {
       fare: v.fare, priced: { stops: v.stops || [], stopsExtra: v.stopsExtra || 0, stopsKm: v.stopsKm != null ? v.stopsKm : null },
-      seats, trailer, summary: s, totalCents: Math.round(s.total * 100), ret: r.ret, hours, email: email || null,
+      seats, trailer, summary: s, totalCents, ret: r.ret, hours, email: email || null,
+      retRoute: differs ? { pickup: r.ret.pickup, dropoff: r.ret.dropoff, address: tidy(b.returnAddress, 300) || null,
+                            cents: shareOf(totalCents, v.legs[0].amount, v.legs[1].amount) } : null,
       stops: stopsObj ? JSON.stringify(stopsObj) : null,
       clientRef: String(b.clientRef || "").trim().slice(0, 60) || null,
-      ends: t.hours ? JSON.stringify({ pickup: t.pu }) : JSON.stringify({ pickup: t.pu, dropoff: t.dro }),
+      ends: endsJson(b, t, differs),
       commissionCents: 0, pct: 0, rateCard: c.id, cardLabel: c.label, resummarize: sumOf,
       pax: parseInt(b.pax, 10) || 1,
     };
@@ -919,14 +1075,18 @@ module.exports = function installAgentPortal(ctx) {
           passenger_name, passenger_phone, passenger_email, flight, address, notes,
           pax, child_seats, trailer, total_cents, commission_cents, commission_pct,
           client_ref, return_date, return_time, return_flight, hire_hours, ends, stops,
-          booked_by, booked_by_id, tour_ref, tour_name, tour_seq, rate_card)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)`,
+          booked_by, booked_by_id, tour_ref, tour_name, tour_seq, rate_card,
+          return_pickup, return_dropoff, return_address, return_cents)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,
+               $33,$34,$35,$36)`,
       [b.ref, req.agent.code, b.pickup, b.dropoff, b.vehicle, b.date, b.time,
        b.name, b.phone, p.email, b.flight || null, b.address || null, b.notes || null,
        p.pax, p.seats, p.trailer, p.totalCents, p.commissionCents, p.pct != null ? p.pct : pct,
        p.clientRef, p.ret ? p.ret.date : null, p.ret ? p.ret.time : null, p.ret ? (p.ret.flight || null) : null, p.hours, p.ends, p.stops,
        bookedByOf(req), req.user && req.user.id ? req.user.id : null,
-       tour ? tour.ref : null, tour ? tour.name : null, tour ? tour.seq : null, p.rateCard || null]
+       tour ? tour.ref : null, tour ? tour.name : null, tour ? tour.seq : null, p.rateCard || null,
+       /* a return from a different address (13 Dec 2026); NULL = the reverse */
+       ...retColumns(p)]
     );
   }
 
@@ -1096,7 +1256,9 @@ module.exports = function installAgentPortal(ctx) {
           notifyOffice(
             `AGENT LATE CANCELLATION (${req.agent.code}, ${fee}% charged): ${bk0.pickup} -> ${bk0.dropoff} [${bk0.ref}]`,
             `LATE CANCELLATION by ${whoDid(req)} - ${Math.round(h0 * 10) / 10} hours before pick-up\n\n` +
-            `Reference: ${bk0.ref}\nRoute: ${bk0.pickup} -> ${bk0.dropoff}\nWas: ${isoOf(bk0.pickup_date)} ${bk0.pickup_time}\n` +
+            `Reference: ${bk0.ref}\nRoute: ${bk0.pickup} -> ${bk0.dropoff}\n` +
+            (agentReturnOf(bk0).differs && bk0.return_date ? `Return route: ${agentReturnOf(bk0).pickup} to ${agentReturnOf(bk0).dropoff}\n` : "") +
+            `Was: ${isoOf(bk0.pickup_date)} ${bk0.pickup_time}\n` +
             `Passenger: ${bk0.passenger_name}\nVehicle: ${bk0.vehicle}\n\n` +
             `${isI ? "Interstate policy" : "Rate card policy"}: ${fee}% of ${money(bk0.total_cents)} = ${money(feeCents)}, stays on their next invoice.\n` +
             (isI ? `Tell the interstate partner it is cancelled (they will charge us in full inside 24 hours).\n` : "") +
@@ -1119,6 +1281,8 @@ module.exports = function installAgentPortal(ctx) {
         `CANCELLED by ${whoDid(req)}\n\n` +
         (officeNow() && officeNow().notes.length ? `Office override: ${officeNow().notes.join(", ")}.\n\n` : "") +
         `Reference: ${bk.ref}\nRoute: ${bk.pickup} -> ${bk.dropoff}\n` +
+        /* a return from a different address (13 Dec 2026) */
+        (agentReturnOf(bk).differs && bk.return_date ? `Return route: ${agentReturnOf(bk).pickup} to ${agentReturnOf(bk).dropoff}\n` : "") +
         `Was: ${bk.pickup_date instanceof Date ? bk.pickup_date.toISOString().slice(0,10) : bk.pickup_date} ${bk.pickup_time}\n` +
         `Passenger: ${bk.passenger_name}\nVehicle: ${bk.vehicle}\n` +
         `Commission reversed: ${money(bk.commission_cents)}\n`,
@@ -1310,13 +1474,16 @@ module.exports = function installAgentPortal(ctx) {
            address=$11, notes=$12, pax=$13, child_seats=$14, trailer=$15,
            total_cents=$16, commission_cents=$17, commission_pct=$18, updated_at=now(),
            client_ref=$19, return_date=$20, return_time=$21, return_flight=$22, hire_hours=$23, ends=$24, stops=$25, changed_by=$26,
-           rate_card=$27
+           rate_card=$27,
+           return_pickup=$28, return_dropoff=$29, return_address=$30, return_cents=$31
          WHERE ref = $1`,
         [old.ref, b.pickup, b.dropoff, b.vehicle, b.date, b.time,
          b.name, b.phone, p.email, b.flight || null, b.address || null, b.notes || null,
          p.pax, p.seats, p.trailer, p.totalCents, p.commissionCents, p.pct != null ? p.pct : pct,
          p.clientRef, p.ret ? p.ret.date : null, p.ret ? p.ret.time : null, p.ret ? (p.ret.flight || null) : null, p.hours, p.ends, p.stops, bookedByOf(req),
-         p.rateCard || null]
+         p.rateCard || null,
+         /* the return route as it is now: NULL again when it is back to the reverse */
+         ...retColumns(p)]
       );
 
       /* a payment link made for the old price is now wrong */
@@ -1328,8 +1495,13 @@ module.exports = function installAgentPortal(ctx) {
         `AGENT AMENDED (${req.agent.code}): ${b.pickup} -> ${b.dropoff} (${b.date} ${b.time}) [${old.ref}]`,
         `AMENDED by ${whoDid(req)}\n\n` +
         `WAS: ${old.pickup} -> ${old.dropoff}, ${old.vehicle}, ${wasDate} ${old.pickup_time}, ` +
-        `${old.passenger_name}, total ${money(old.total_cents)}\n\n` +
-        `NOW:\n${p.summary.text}\n\n` +
+        `${old.passenger_name}, total ${money(old.total_cents)}\n` +
+        /* the return route as it was, when a return from a different address is
+           involved before or after (13 Dec 2026); otherwise the text is as before */
+        (old.return_date && (agentReturnOf(old).differs || p.retRoute)
+          ? `WAS RETURN: ${isoOf(old.return_date)} ${old.return_time || ""}, ${agentReturnOf(old).pickup} to ${agentReturnOf(old).dropoff}` +
+            (agentReturnOf(old).address ? ` (${agentReturnOf(old).address})` : "") + "\n" : "") +
+        `\nNOW:\n${p.summary.text}\n\n` +
         (p.ix ? `Invoice the agent the interstate price: ${money(p.totalCents)} (was ${money(old.total_cents)}) - net, no commission\n` + ixOffice(p) +
           `Tell the interstate partner about the change.\n`
           : p.rateCard ? `Invoice the agent the rate card price: ${money(p.totalCents)} (was ${money(old.total_cents)}) - net, no commission\n`
@@ -1410,8 +1582,9 @@ module.exports = function installAgentPortal(ctx) {
       let stops = [];
       try { const j = bk.stops ? JSON.parse(bk.stops) : null; stops = j && Array.isArray(j.list) ? j.list : []; } catch (e) { stops = []; }
       const rd = isoOf(bk.return_date);
+      const rr = agentReturnOf(bk);
       const sub = [stops.length ? `via ${stops.map((s) => s.suburb || s.address).join(", ")}` : "",
-                   rd ? `return ${rd} at ${bk.return_time || ""}` : "", bk.flight ? `flight ${bk.flight}` : ""].filter(Boolean).join("  ·  ");
+                   rd ? `return ${rd} at ${bk.return_time || ""}` + (rr.differs ? `, ${rr.pickup} to ${rr.dropoff}` : "") : "", bk.flight ? `flight ${bk.flight}` : ""].filter(Boolean).join("  ·  ");
       doc.font("Helvetica").fontSize(9.5);
       const h = Math.max(30, doc.heightOfString(trip, { width: 202 }) + (sub ? doc.heightOfString(sub, { width: 202 }) + 4 : 0) + 14);
       if (y + h > H - 74 - 20) { foot(); doc.addPage({ size: "A4", margin: 0 }); head(); y = 146; header(); }
@@ -1435,6 +1608,14 @@ module.exports = function installAgentPortal(ctx) {
         .text("Each trip has its own voucher on the pages that follow. Please show the right one to your chauffeur. Any changes should go through the travel agent who made this booking.", L, y, { width: CW });
     }
     foot();
+  }
+
+  /* The return leg's two ends on an agent booking (13 Dec 2026): the reverse
+     of the outbound unless the booking stores a different return route. */
+  function agentReturnOf(bk) {
+    const rp = String((bk && bk.return_pickup) || "").trim(), rd = String((bk && bk.return_dropoff) || "").trim();
+    const address = String((bk && bk.return_address) || "").trim();
+    return { pickup: rp || bk.dropoff, dropoff: rd || bk.pickup, address, differs: !!(rp || rd || address) };
   }
 
   function drawVoucher(doc, bk, agentName) {
@@ -1470,12 +1651,15 @@ module.exports = function installAgentPortal(ctx) {
         bk.trailer ? "Luggage trailer" : "",
       ].filter(Boolean).join(", ") || "None";
       const rdate = bk.return_date instanceof Date ? bk.return_date.toISOString().slice(0, 10) : (bk.return_date ? String(bk.return_date) : "");
+      const retOf = agentReturnOf(bk);
       const rows = [
         bk.hire_hours ? ["SERVICE", `${bk.hire_hours} hours as directed from ${bk.pickup}`] : ["ROUTE", `${bk.pickup}  to  ${bk.dropoff}`],
         ["DATE & TIME", `${date} at ${bk.pickup_time}`],
         (() => { let l = []; try { const j = bk.stops ? JSON.parse(bk.stops) : null; l = j && Array.isArray(j.list) ? j.list : []; } catch (e) { l = []; }
                  return l.length ? ["STOPS ON THE WAY", l.map((x, i) => `${i + 1}) ${x.address || x.suburb}`).join("\n")] : null; })(),
-        rdate ? ["RETURN",`${rdate} at ${bk.return_time || ""}  ·  ${bk.dropoff}  to  ${bk.pickup}${bk.return_flight ? "  ·  flight " + bk.return_flight : ""}`] : null,
+        rdate ? ["RETURN",`${rdate} at ${bk.return_time || ""}  ·  ${retOf.pickup}  to  ${retOf.dropoff}${bk.return_flight ? "  ·  flight " + bk.return_flight : ""}`] : null,
+        /* a return from a different address: its own street address */
+        rdate && retOf.differs && retOf.address ? ["RETURN ADDRESS", retOf.address] : null,
         bk.client_ref ? ["YOUR REFERENCE", bk.client_ref] : null,
         bk.tour_ref ? ["TOUR", `${bk.tour_name || bk.tour_ref}${bk.tour_seq ? "  ·  trip " + bk.tour_seq : ""}  ·  ${bk.tour_ref}`] : null,
         ["VEHICLE", bk.vehicle],
@@ -1778,6 +1962,10 @@ module.exports = function installAgentPortal(ctx) {
     returnDate: r.return_date instanceof Date ? r.return_date.toISOString().slice(0, 10) : (r.return_date || null),
     returnTime: r.return_time || null,
     returnFlight: r.return_flight || "",
+    /* a return from a different address; empty = the reverse of the outbound */
+    returnPickup: r.return_pickup || "", returnDropoff: r.return_dropoff || "",
+    returnAddress: r.return_address || "",
+    returnShare: r.return_cents != null ? r.return_cents / 100 : null,
     hours: r.hire_hours || null,
     rateCard: r.rate_card || null,
     rateCardKind: r.rate_card && card.SERVICE[r.rate_card] ? card.SERVICE[r.rate_card].kind : ix.isIx(r.rate_card) ? "interstate" : null,
@@ -1985,6 +2173,10 @@ module.exports = function installAgentPortal(ctx) {
     puAddress: r.pu_address || "", doAddress: r.do_address || "",
     pax: r.pax, childSeats: r.child_seats, trailer: r.trailer,
     returnDate: r.return_date, returnTime: r.return_time, returnFlight: r.return_flight,
+    /* a return from a different address; empty = the reverse of the outbound */
+    returnPickup: r.return_pickup || "", returnDropoff: r.return_dropoff || "",
+    returnPickupAddress: r.return_pu_address || "", returnDropoffAddress: r.return_do_address || "",
+    returnShare: r.return_cents != null ? r.return_cents / 100 : null,
     hours: r.hire_hours || null,
     /* Plain text dates for the amend form; the Date objects above can slide a day in JSON. */
     dateText: r.pickup_date_text || null, returnDateText: r.return_date_text || null,
@@ -2030,16 +2222,46 @@ module.exports = function installAgentPortal(ctx) {
     if (!ref) return;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(String((b && b.date) || "")) ? b.date : null;
     const cents = Math.round(Number((s && s.total) || 0) * 100);
+    /* A return from a different address (13 Dec 2026): its two ends and street
+       addresses, and the return leg's share of the total by the two legs' fares.
+       NULL for everything else - the reverse of the outbound, as before. */
+    const rl = typeof returnLeg === "function" ? returnLeg(b) : null;
+    const rd = rl && rl.differs ? rl : null;
+    const split = !rd || !s ? null : Array.isArray(s.returnSplit) ? s.returnSplit
+      : s.outFare > 0 && s.retFare > 0 ? [s.outFare, s.retFare] : null;
+    /* The share is of the total the row KEEPS, and an unpaid row keeps the
+       larger of its stored total and this save's (GREATEST below) - so a
+       reused reference paid for less (a promotion code, say) must not split
+       the stored total by the smaller amount. A paid or cancelled row keeps
+       its own share anyway. */
+    let baseCents = cents;
+    if (split) {
+      const old = await pool.query("SELECT total_cents, status FROM web_bookings WHERE ref = $1", [ref]).catch(() => ({ rows: [] }));
+      const o = old.rows && old.rows[0];
+      if (o && !["paid", "cancelled"].includes(o.status) && Number(o.total_cents) > baseCents) baseCents = Number(o.total_cents);
+    }
+    const retCents = split && split[0] + split[1] > 0 ? Math.round(baseCents * split[1] / (split[0] + split[1])) : null;
     await pool.query(
       `INSERT INTO web_bookings
          (ref, pickup, dropoff, vehicle, pickup_date, pickup_time, passenger_name,
           passenger_phone, passenger_email, flight, address, notes, pax, child_seats,
           trailer, total_cents, status, user_agent, return_date, return_time, return_flight,
-          payment_intent, hire_hours, stops, pu_address, do_address, confirmed_at, paid_at)
+          payment_intent, hire_hours, stops, pu_address, do_address,
+          return_pickup, return_dropoff, return_pu_address, return_do_address, return_cents, confirmed_at, paid_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,
+               $27,$28,$29,$30,$31,
                CASE WHEN $17 IN ('confirmed','paid') THEN now() END,
                CASE WHEN $17 = 'paid' THEN now() END)
        ON CONFLICT (ref) DO UPDATE SET
+         /* The return route (13 Dec 2026) is NOT kept like the addresses
+            below: until the booking is paid the latest save wins, and a NULL
+            (an ordinary return) clears a route saved earlier. Listed before
+            status so it reads the status the row had before this save. */
+         return_pickup     = CASE WHEN web_bookings.status IN ('paid', 'cancelled') THEN web_bookings.return_pickup     ELSE EXCLUDED.return_pickup END,
+         return_dropoff    = CASE WHEN web_bookings.status IN ('paid', 'cancelled') THEN web_bookings.return_dropoff    ELSE EXCLUDED.return_dropoff END,
+         return_pu_address = CASE WHEN web_bookings.status IN ('paid', 'cancelled') THEN web_bookings.return_pu_address ELSE EXCLUDED.return_pu_address END,
+         return_do_address = CASE WHEN web_bookings.status IN ('paid', 'cancelled') THEN web_bookings.return_do_address ELSE EXCLUDED.return_do_address END,
+         return_cents      = CASE WHEN web_bookings.status IN ('paid', 'cancelled') THEN web_bookings.return_cents      ELSE EXCLUDED.return_cents END,
          /* Never walk a booking backwards. The webhook and a later re-save can
             arrive in either order, and paid is the end of the line - as is
             cancelled, which only the office's Cancel button sets. */
@@ -2065,7 +2287,11 @@ module.exports = function installAgentPortal(ctx) {
        String((b && b.paymentIntent) || "").trim() || null,
        hoursOf(b), stopsJson(b),
        String((b && b.pickupAddress) || "").trim().slice(0, 300) || null,
-       String((b && b.dropoffAddress) || "").trim().slice(0, 300) || null]
+       String((b && b.dropoffAddress) || "").trim().slice(0, 300) || null,
+       rd ? String(rd.pickup).slice(0, 120) : null, rd ? String(rd.dropoff).slice(0, 120) : null,
+       rd ? String(rd.pickupAddress || "").slice(0, 300) || null : null,
+       rd ? String(rd.dropoffAddress || "").slice(0, 300) || null : null,
+       retCents]
     );
     /* Paid means the link has done its job. Switching it off stops a second
        payment and stops a forwarded link being payable by anyone else. */
@@ -2146,19 +2372,29 @@ button{font:600 16px/1 inherit;padding:16px 26px;border:0;border-radius:9px;curs
        so a caller cannot supply one and overwrite somebody else's row. */
     if (!AGENTS_ON || !pool || !q || !q.email) return null;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(String(q.date || "")) ? q.date : null;
+    /* the return route (13 Dec 2026): a request with one return route and a
+       payment with another are two different trips, never one reference.
+       Stored values are already trimmed (saveWebBooking). */
+    const rr = q.returnRoute && q.returnRoute.differs ? q.returnRoute : null;
+    const low = (v) => String(v == null ? "" : v).trim().toLowerCase();
     const { rows } = await pool.query(
       `SELECT ref FROM web_bookings
         WHERE status IN ('requested', 'confirmed')
           AND lower(passenger_email) = lower($1)
           AND pickup = $2 AND dropoff = $3
-          AND pickup_date IS NOT DISTINCT FROM $4::date
+          AND (pickup_date = $4::date OR (pickup_date IS NULL AND $4::date IS NULL))
           AND COALESCE(pickup_time, '') = COALESCE($5, '')
           AND NOT (COALESCE(vehicle, '') = ANY($6::text[]))
+          AND lower(COALESCE(return_pickup, '')) = $7
+          AND lower(COALESCE(return_dropoff, '')) = $8
+          AND lower(COALESCE(return_pu_address, '')) = $9
+          AND lower(COALESCE(return_do_address, '')) = $10
           AND created_at > now() - interval '60 days'
         ORDER BY created_at DESC LIMIT 1`,
       /* $6: a request-only car (First Class Sedan) keeps its own reference - a card
          payment for another vehicle on the same trip must never mark it paid */
-      [q.email, q.pickup || null, q.dropoff || null, date, q.time || "", VEHICLES.filter(requestOnly)]);
+      [q.email, q.pickup || null, q.dropoff || null, date, q.time || "", VEHICLES.filter(requestOnly),
+       rr ? low(rr.pickup) : "", rr ? low(rr.dropoff) : "", rr ? low(rr.pickupAddress) : "", rr ? low(rr.dropoffAddress) : ""]);
     return rows[0] ? rows[0].ref : null;
   }
 
@@ -2184,6 +2420,10 @@ button{font:600 16px/1 inherit;padding:16px 26px;border:0;border-radius:9px;curs
     return [
       `Booking reference: ${r.ref}`,
       `Route: ${r.pickup} -> ${r.dropoff}`,
+      /* only for a return from a different address */
+      r.return_pickup || r.return_dropoff ? `Return route: ${r.return_pickup || r.dropoff} to ${r.return_dropoff || r.pickup}` : null,
+      (r.return_pickup || r.return_dropoff) && r.return_pu_address ? `Return pick-up address: ${r.return_pu_address}` : null,
+      (r.return_pickup || r.return_dropoff) && r.return_do_address ? `Return drop-off address: ${r.return_do_address}` : null,
       `When: ${r.pickup_date_text || "-"} ${r.pickup_time || ""}`.trim(),
       `Vehicle: ${r.vehicle}`,
       `Passengers: ${r.pax}`,
@@ -2200,7 +2440,7 @@ button{font:600 16px/1 inherit;padding:16px 26px;border:0;border-radius:9px;curs
 <dt>Passenger</dt><dd>${esc(r.passenger_name)}</dd>
 <dt>Route</dt><dd>${esc(r.pickup)} &rarr; ${esc(r.dropoff)}</dd>
 <dt>When</dt><dd>${esc(r.pickup_date_text || "-")} ${esc(r.pickup_time || "")}</dd>
-<dt>Vehicle</dt><dd>${esc(r.vehicle)}</dd>
+${r.return_pickup || r.return_dropoff ? `<dt>Return</dt><dd>${esc(r.return_date_text || "")} ${esc(r.return_time || "")} &middot; ${esc(r.return_pickup || r.dropoff)} &rarr; ${esc(r.return_dropoff || r.pickup)}</dd>\n` : ""}<dt>Vehicle</dt><dd>${esc(r.vehicle)}</dd>
 <dt>Total</dt><dd>${esc(rowMoney(r))}</dd>
 </dl>`;
   }
@@ -2252,6 +2492,17 @@ button{font:600 16px/1 inherit;padding:16px 26px;border:0;border-radius:9px;curs
         hours: r.hire_hours ? String(r.hire_hours) : "",
         pu_address: String(r.pu_address || "").slice(0, 300),
         do_address: String(r.do_address || "").slice(0, 300),
+        /* a return from a different address (13 Dec 2026), as the website's
+           checkout sends it; left out for an ordinary return, so its link
+           metadata is exactly as before */
+        ...(r.return_pickup || r.return_dropoff ? {
+          return_pickup: String(r.return_pickup || "").slice(0, 120),
+          return_dropoff: String(r.return_dropoff || "").slice(0, 120),
+          return_pu_address: String(r.return_pu_address || "").slice(0, 300),
+          return_do_address: String(r.return_do_address || "").slice(0, 300),
+          return_fares: r.return_cents != null && r.total_cents > r.return_cents
+            ? (r.total_cents - r.return_cents) + "/" + r.return_cents : "",
+        } : {}),
         /* read by the webhook, which settles the deposit and stops there */
         ...(dep ? { deposit_for: r.ref, deposit_cents: String(dep) } : {}),
       },
@@ -2552,6 +2803,9 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
       returnDate: r.return_date_text || "", returnTime: r.return_time || "",
       returnFlight: r.return_flight || "",
       pickupAddress: r.pu_address || "", dropoffAddress: r.do_address || "",
+      /* empty for an ordinary return: returnLeg then gives the reverse */
+      returnPickup: r.return_pickup || "", returnDropoff: r.return_dropoff || "",
+      returnPickupAddress: r.return_pu_address || "", returnDropoffAddress: r.return_do_address || "",
       hourly: r.hire_hours ? { hours: r.hire_hours } : undefined,
       paid: r.status === "paid", confirmed: r.status === "confirmed" || r.status === "paid",
       ...(() => { const j = stopsOf(r); return j ? { stops: j.list, stopsExtra: j.extra || 0, stopsKm: j.km } : {}; })(),
@@ -2660,8 +2914,18 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
     const parts = [flat(x && x.pickupAddress), flat(x && x.dropoffAddress)].filter(Boolean);
     return (parts.length ? parts : [flat(x && x.address)].filter(Boolean)).sort().join("|");
   };
+  /* Where the return leg runs (13 Dec 2026): the two places, so moving only
+     the return's drop-off re-prices. For an ordinary return these are the
+     outbound's places reversed - already compared - so nothing changes for
+     it. The return's street lines are not part of the price: the office
+     prices a leg between two suburbs by their names. */
+  const retPlaces = (x) => {
+    const r = typeof returnLeg === "function" ? returnLeg(x) : null;
+    return r ? flat(r.pickup) + "|" + flat(r.dropoff) : "";
+  };
   function samePriceInputs(was, b) {
     return was.pickup === b.pickup && was.dropoff === b.dropoff && was.vehicle === b.vehicle
+      && retPlaces(was) === retPlaces(b)
       && (parseInt(was.childSeats, 10) || 0) === (parseInt(b.childSeats, 10) || 0)
       && !!was.trailer === !!b.trailer
       && !!was.returnDate === !!b.returnDate
@@ -2693,6 +2957,14 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
     if ((parseInt(was.pax, 10) || 1) !== (parseInt(b.pax, 10) || 1)) out.push(`passengers changed from ${parseInt(was.pax, 10) || 1} to ${parseInt(b.pax, 10) || 1}`);
     if (flat(was.name) !== flat(b.name) || flat(was.phone) !== flat(b.phone) || flat(was.email) !== flat(b.email)) out.push("contact details updated");
     if (addrKey(was) !== addrKey(b)) out.push("address updated");
+    /* a return from a different address, before or after: named, not repeated */
+    const wr = typeof returnLeg === "function" ? returnLeg(was) : null;
+    const nr = typeof returnLeg === "function" ? returnLeg(b) : null;
+    if (wr && nr && (wr.differs || nr.differs)) {
+      if (flat(wr.pickup) !== flat(nr.pickup)) out.push("return pick-up changed");
+      if (flat(wr.dropoff) !== flat(nr.dropoff)) out.push("return drop-off changed");
+      if (flat(wr.pickupAddress) !== flat(nr.pickupAddress) || flat(wr.dropoffAddress) !== flat(nr.dropoffAddress)) out.push("return address updated");
+    }
     if (flat(was.notes) !== flat(b.notes)) out.push("notes updated");
     return out;
   }
@@ -2700,6 +2972,27 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
   /* The office form, parsed, validated and priced - shared by create and
      amend so the two can never disagree about what a valid booking is.
      Sends the refusal itself and returns null when the form is not usable. */
+  const OFFICE_RET_KEYS = ["returnPickup", "returnDropoff", "returnPickupAddress", "returnDropoffAddress"];
+  /* a return place as the list spells it, whatever case it was typed in */
+  const listPlace = (v) => {
+    const t = String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, 120);
+    if (!t || PRICED_PLACES.has(t)) return t;
+    for (const p of PRICED_PLACES) if (p.toLowerCase() === t.toLowerCase()) return p;
+    return t;
+  };
+  /* An office leg's one-way fare as parseOfficeBooking prices the outbound -
+     the fare tables, then two suburbs point to point by name - on a copy
+     with no stops. Only for an agreed price's split of the total. */
+  async function officeLegFare(pickup, dropoff, vehicle) {
+    let f = await fareForBooking({ pickup, dropoff, vehicle });
+    if (f == null && !HUBS.has(pickup) && !HUBS.has(dropoff)) {
+      f = await fareForBooking({ pickup, dropoff, vehicle, p2p: {
+        pickup: { suburb: pickup, address: pickup + ", QLD, Australia" },
+        dropoff: { suburb: dropoff, address: dropoff + ", QLD, Australia" },
+      } });
+    }
+    return f;
+  }
   async function parseOfficeBooking(b0, res, keepPrice) {
     const b = {
       pickup: String(b0.pickup || "").trim(), dropoff: String(b0.dropoff || "").trim(),
@@ -2716,6 +3009,13 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
       notes: String(b0.notes || "").trim().slice(0, 450),
       returnDate: isoDate(b0.returnDate), returnTime: hhmm(b0.returnTime),
       returnFlight: String(b0.returnFlight || "").trim().slice(0, 40),
+      /* A return from a different address (13 Dec 2026), as the form sent it.
+         normaliseAddresses below drops it when there is no return, or when it
+         is only the reverse of the outbound typed out again. */
+      ...(OFFICE_RET_KEYS.some((k) => b0[k] != null && String(b0[k]).trim() !== "") ? {
+        returnPickup: listPlace(b0.returnPickup), returnDropoff: listPlace(b0.returnDropoff),
+        returnPickupAddress: String(b0.returnPickupAddress || ""), returnDropoffAddress: String(b0.returnDropoffAddress || ""),
+      } : {}),
       /* Up to three stops along the way, each an address the office typed;
          priced by the extra distance in fareForBooking. */
       stops: (Array.isArray(b0.stops) ? b0.stops : [])
@@ -2752,6 +3052,11 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
     if (ret && (ret.date < b.date || (ret.date === b.date && ret.time <= b.time))) {
       return refuse("The return trip has to be after the outbound one.");
     }
+    /* a return from a different address: two different places, like the outbound */
+    if (ret && ret.differs) {
+      if (!ret.pickup || !ret.dropoff) return refuse("Please choose where the return trip starts and ends.");
+      if (ret.pickup.trim().toLowerCase() === ret.dropoff.trim().toLowerCase()) return refuse("The return pick-up and drop-off are the same place.");
+    }
     const override = Math.round(Number(b0.overrideTotal));
     const hasOverride = Number.isFinite(override) && override > 0;
     /* An amendment that changed nothing the price is built from: the stored
@@ -2774,8 +3079,9 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
       }
       return { b, ret: null, fare, override, hasOverride };
     }
+    const retDiff = !!(ret && ret.differs);
     if (!hasOverride) {
-      const unknown = [b.pickup, b.dropoff].filter((p) => !PRICED_PLACES.has(p));
+      const unknown = [b.pickup, b.dropoff].concat(retDiff ? [ret.pickup, ret.dropoff] : []).filter((p) => !PRICED_PLACES.has(p));
       if (unknown.length) {
         return refuse(`"${unknown[0]}" is not in our priced places list. Pick-up and drop-off need to be a suburb or airport from the suggestions ` +
           `(start typing and choose one) - put the street address in the exact-address box. Or type the agreed total in the override box.`);
@@ -2795,7 +3101,31 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
     if (fare == null && !hasOverride) {
       return refuse("There is no online price for that route or vehicle — type the agreed total in the override box.");
     }
-    return { b, ret, fare, override, hasOverride };
+    /* A return from a different address (13 Dec 2026): the return leg gets
+       its own one-way fare by the same engine - on a copy, so the outbound's
+       stops and distance stay the outbound's - and bookingSummary takes 10%
+       off the pair. An ordinary return is never priced again: its return leg
+       is the outbound fare. Unpriceable is handled like the outbound. */
+    let fareRet = null;
+    if (retDiff && !hasOverride) {
+      fareRet = typeof returnFareFor === "function" ? await returnFareFor(b, ret, fare, { p2pByName: true }) : null;
+      if (fareRet == null) {
+        return refuse(`There is no online price for the return leg (${ret.pickup} to ${ret.dropoff}) with that vehicle — type the agreed total in the override box, or book the return as its own trip.`);
+      }
+      ret.fare = fareRet;
+    }
+    /* An agreed price is never split by a list price it was not given - but
+       when both legs do have list fares, the board shares the agreed total
+       between the legs in that proportion (NULL, half each, otherwise). */
+    let split = null;
+    if (retDiff && hasOverride && [b.pickup, b.dropoff, ret.pickup, ret.dropoff].every((p) => PRICED_PLACES.has(p))) {
+      try {
+        const o = await officeLegFare(b.pickup, b.dropoff, b.vehicle);
+        const r2 = o > 0 && typeof returnFareFor === "function" ? await returnFareFor(b, { ...ret }, o, { p2pByName: true }) : null;
+        if (o > 0 && r2 > 0) split = [o, r2];
+      } catch (e) { console.error("office return split:", e.message); }
+    }
+    return { b, ret, fare, fareRet, split, override, hasOverride };
   }
 
   app.post("/admin/web-booking/create", requireAdmin, async (req, res) => {
@@ -2820,6 +3150,8 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
       b.confirmed = true;
       const s = bookingSummary(b, hasOverride ? 0 : fare, b.childSeats, b.trailer, ret);
       if (hasOverride) s.total = override;
+      /* an agreed price on a return from a different address: the legs' share */
+      if (parsed.split) s.returnSplit = parsed.split;
       const tag = b.paid ? " (PAID)" : hasOverride ? " (agreed price)" : "";
       s.text = s.text
         .replace(/^Fare: \$0 (one-way|for \d+ hours.*)\n/m, "")
@@ -2852,7 +3184,9 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
               (depPct ? `\nThe $${s.total - s.depositDue} balance is NOT requested automatically - send it from the admin page (Web bookings > Send balance link) when you're ready.\n` : ""),
       }).catch((e) => console.error("office booking copy:", e.message));
       console.log("office booking:", b.ref, mode + (depPct ? " " + depPct + "%" : ""), emailed ? "emailed" : "no guest email");
-      res.json({ ok: true, ref: b.ref, total: s.total, emailed, payUrl, deposit: s.depositDue || 0, depositPct: depPct || null });
+      res.json({ ok: true, ref: b.ref, total: s.total, emailed, payUrl, deposit: s.depositDue || 0, depositPct: depPct || null,
+                 /* a return from a different address at list price: each leg's one-way fare */
+                 ...(s.returnDiffers && !hasOverride ? { legs: { out: s.outFare, back: s.retFare } } : {}) });
     } catch (err) {
       console.error("office booking:", err);
       res.status(500).json({ error: "Could not make that booking." });
@@ -3185,6 +3519,7 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
       } else {
         s = bookingSummary(b, hasOverride ? 0 : fare, b.childSeats, b.trailer, ret);
         if (hasOverride) s.total = override;
+        if (parsed.split) s.returnSplit = parsed.split;
         s.text = s.text
           .replace(/^Fare: \$0 (one-way|for \d+ hours.*)\n/m, "")
           .replace(/^Return fare: \$0 .*\n/m, "")
@@ -3212,6 +3547,18 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
       /* A deposit booking's percentage, which an unpaid one may change. */
       const depPct = r.deposit_pct ? (!wasPaid && b0.depositPct != null && b0.depositPct !== "" ? depositPctOf(b0.depositPct) : r.deposit_pct) : null;
       if (r.deposit_pct && !depPct) return res.status(400).json({ error: `The deposit has to be between ${DEPOSIT_MIN}% and ${DEPOSIT_MAX}% of the total.` });
+      /* The return route (13 Dec 2026): written every time, so an amend back to
+         an ordinary return clears it. Its share of the total follows the new
+         total by the two legs' fares; a kept price keeps the share it had
+         (the return's places did not move, or it would have been re-priced). */
+      const rd = ret && ret.differs ? ret : null;
+      let retCents = null;
+      if (rd && priceKept) {
+        retCents = r.return_cents > 0 && r.return_cents < newCents ? r.return_cents : null;
+      } else if (rd) {
+        const sp = Array.isArray(s.returnSplit) ? s.returnSplit : s.outFare > 0 && s.retFare > 0 ? [s.outFare, s.retFare] : null;
+        retCents = sp && sp[0] + sp[1] > 0 ? Math.round(newCents * sp[1] / (sp[0] + sp[1])) : null;
+      }
 
       await pool.query(
         `UPDATE web_bookings SET
@@ -3220,7 +3567,8 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
            address = $11, notes = $12, pax = $13, child_seats = $14, trailer = $15,
            total_cents = $16, return_date = $17, return_time = $18, return_flight = $19,
            stops = $20, hire_hours = $21, pu_address = $22, do_address = $23,
-           deposit_pct = $24` +
+           deposit_pct = $24, return_pickup = $25, return_dropoff = $26,
+           return_pu_address = $27, return_do_address = $28, return_cents = $29` +
         /* A change that left the price alone leaves a balance owing, and its link, alone too. */
         (priceKept ? "" : ", balance_cents = 0, balance_link_id = NULL, balance_link_url = NULL") +
         /* An unpaid booking's link is replaced; a paid one keeps its payment history. */
@@ -3229,7 +3577,11 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
         [ref, b.pickup, b.dropoff, b.vehicle, b.date, b.time, b.name, b.phone, b.email || null,
          b.flight || null, b.address || null, b.notes || null, b.pax, b.childSeats, b.trailer,
          newCents, b.returnDate || null, b.returnTime || null, b.returnFlight || null, stopsJson(b), hoursOf(b),
-         b.pickupAddress || null, b.dropoffAddress || null, depPct]);
+         b.pickupAddress || null, b.dropoffAddress || null, depPct,
+         rd ? String(rd.pickup).slice(0, 120) : null, rd ? String(rd.dropoff).slice(0, 120) : null,
+         rd ? String(rd.pickupAddress || "").slice(0, 300) || null : null,
+         rd ? String(rd.dropoffAddress || "").slice(0, 300) || null : null,
+         retCents]);
 
       /* An earlier balance link, if any, is now wrong - switch it off. */
       if (r.balance_link_id && stripe && !priceKept) {
@@ -3290,7 +3642,8 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
       res.json({ ok: true, ref, total: s.total, was: Math.round(wasCents / 100), emailed, payUrl, status: r.status,
                  refunded: s.refund || 0, balance: s.balance || 0, balanceLink: !!(s.balance && payUrl),
                  deposit: s.depositDue || 0, depositPct: depPct || null, manual: wasPaid && manual && diff !== 0,
-                 priceKept, changes });
+                 priceKept, changes,
+                 ...(!priceKept && s.returnDiffers && !hasOverride ? { legs: { out: s.outFare, back: s.retFare } } : {}) });
     } catch (err) {
       console.error("office amend:", err);
       res.status(500).json({ error: "Could not change that booking." });
@@ -3380,7 +3733,10 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
         try { await mailer.sendMail({
           from: `"Sky Transfers" <${process.env.GMAIL_USER}>`, to: r.passenger_email, replyTo: BOOKINGS_EMAIL,
           subject: `Booking cancelled - Sky Transfers · ${ref}`,
-          text: `Hi ${first},\n\nYour booking ${ref} has been cancelled:\n\n  ${r.pickup_date_text} at ${r.pickup_time}\n  ${r.pickup} -> ${r.dropoff}\n  ${r.vehicle}\n\n${money}\n\n` +
+          text: `Hi ${first},\n\nYour booking ${ref} has been cancelled:\n\n  ${r.pickup_date_text} at ${r.pickup_time}\n  ${r.pickup} -> ${r.dropoff}\n` +
+                /* a return from a different address: its leg named too (13 Dec 2026) */
+                (r.return_pickup || r.return_dropoff ? `  Return ${r.return_date_text || ""} at ${r.return_time || ""}: ${r.return_pickup || r.dropoff} -> ${r.return_dropoff || r.pickup}\n` : "") +
+                `  ${r.vehicle}\n\n${money}\n\n` +
                 `If this wasn't what you expected, or you'd like to book again, reply to this email or call +61 481 437 772.\n\nSky Transfers\nwww.skytransfers.com.au`,
         }); emailed = r.passenger_email; } catch (e) { console.error("cancel guest email:", e.message); }
       }

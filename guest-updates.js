@@ -81,7 +81,9 @@ module.exports = function installGuestUpdates(ctx) {
   }
   const car = (l) => l.vehicleLabel || l.vehicleClass || "our car";
   const atHub = (l) => hubs.has(l.from);
-  const pickupPlace = (l) => (atHub(l) ? l.from : (l.leg === "out" && l.address) || l.from);
+  /* A return from a different address (13 Dec 2026) is collected from its own
+     street address; an ordinary return is told the place name, as before. */
+  const pickupPlace = (l) => (atHub(l) ? l.from : (l.leg === "out" && l.address) || (l.leg === "ret" && l.returnDiffers && l.puAddress) || l.from);
   const meetText = (l) => (atHub(l)
     ? `Your driver will meet you in the arrivals hall at ${l.from} with a name board. Take your time with your bags.`
     : `Your driver will be outside ${pickupPlace(l)} at ${l.time}.`);
