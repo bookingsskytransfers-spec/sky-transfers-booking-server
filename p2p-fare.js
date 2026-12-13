@@ -52,7 +52,7 @@ const CLASS_ADDER = [
   15,   // SUV
   25,   // People Mover
   35,   // Luxury Sedan
-  45,   // Luxury Minivan
+  55,   // Luxury Minivan (+$45 until 13 Dec 2026)
   135,  // Mercedes Sprinter 10-Seater
   195,  // Mercedes Sprinter 14-Seater
   null, // Mercedes Sprinter 18-Seater: no banded price (QUOTE_ONLY)
