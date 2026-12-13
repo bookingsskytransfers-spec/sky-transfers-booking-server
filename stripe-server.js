@@ -382,7 +382,8 @@ function normaliseAddresses(b) {
     const c = combinedAddress(b);
     if (c) b.address = c;
   }
-  return b;
+  /* the optional return route: kept only when it really is a different one */
+  return normaliseReturnRoute(b);
 }
 
 /* A charter's itinerary, typed into Notes as "2:30 pm Collect ... approx
@@ -454,7 +455,10 @@ function confirmationContent(b, s) {
     ["Pick-up", endLine(b.pickup, addr.pu)],
     ...stops.map((x, i) => [`Stop ${i + 1}${ret ? " (outbound)" : ""}`, x.address || x.suburb]),
     hrs ? ["Finishes", addr.dro || "As directed"] : ["Drop-off", endLine(b.dropoff, addr.dro)],
-    ret ? ["Return journey", `${addr.dro || b.dropoff} back to ${b.pickup}`] : null,
+    ret && !ret.differs ? ["Return journey", `${addr.dro || b.dropoff} back to ${b.pickup}`] : null,
+    /* a return from a different address: its own two ends, each with its street */
+    ret && ret.differs ? ["Return pick-up", endLine(ret.pickup, ret.pickupAddress)] : null,
+    ret && ret.differs ? ["Return drop-off", endLine(ret.dropoff, ret.dropoffAddress)] : null,
     addr.either ? ["Address", addr.either] : null,
     hrs && b.notes ? ["Plan for the day", { timeline: itineraryLines(b.notes) }] : null,
     !hrs && b.notes ? ["Notes", String(b.notes)] : null,
@@ -467,6 +471,10 @@ function confirmationContent(b, s) {
   const known = (s.transfer || 0) > 0;
   if (known) {
     if (hrs) pay.push([charter ? `Charter, ${hrs} hours` : `Hourly hire, ${hrs} hours`, `$${s.transfer}`]);
+    else if (ret && ret.differs && s.returnDiffers && s.outFare > 0 && s.retFare > 0) {
+      pay.push(["Return transfer", `$${s.transfer}  ($${s.outFare} out + $${s.retFare} back` +
+        (s.saved ? `, less ${Math.round(RETURN_DISCOUNT * 100)}% for the return)` : ")")]);
+    }
     else if (ret) pay.push(["Return transfer", `$${s.transfer}  (2 x $${Math.round((s.transfer + (s.saved || 0)) / 2)}` +
       (s.saved ? `, less ${Math.round(RETURN_DISCOUNT * 100)}% for the return)` : ")")]);
     else pay.push(["Transfer", `$${s.transfer}`]);
@@ -476,6 +484,8 @@ function confirmationContent(b, s) {
     if (trailer) pay.push(["Luggage trailer", `$${TRAILER_PRICE * legs}${ret ? "  (each leg)" : ""}`]);
   } else {
     if (hrs) pay.push([charter ? `Charter, ${hrs} hours` : `Hourly hire, ${hrs} hours`, "Agreed price"]);
+    /* true for an office agreed-price total and for a webhook-paid one alike */
+    else if (ret && ret.differs) pay.push(["Return transfer", "Both legs on one booking: out, and back from a different address."]);
     else if (ret) pay.push(["Return transfer", `Both legs${seats || trailer ? ", extras each leg" : ""}, ${Math.round(RETURN_DISCOUNT * 100)}% return discount included`]);
     const ex = extrasLabel(b);
     if (!hrs && ex !== "None") pay.push(["Extras", ex + (ret ? " (each leg)" : "")]);
@@ -500,7 +510,7 @@ function confirmationContent(b, s) {
     `Your own chauffeur and vehicle for the ${hrs} hours booked - never shared.`,
     "Your chauffeur stays with the vehicle and follows your plan; changes on the day are fine.",
     "Free changes and cancellation up to 24 hours before the start time.",
-  ] : (isHubPlace(b.pickup) || isHubPlace(b.dropoff)) ? [
+  ] : (isHubPlace(b.pickup) || isHubPlace(b.dropoff) || (ret && ret.differs && (isHubPlace(ret.pickup) || isHubPlace(ret.dropoff)))) ? [
     "Meet & greet: at the airport your chauffeur waits in arrivals with a name board.",
     "We track your flight. 30 minutes' free waiting after landing (60 minutes for international arrivals).",
     "Free changes and cancellation up to 24 hours before pick-up.",
@@ -801,7 +811,37 @@ function postToZapier(b, s) {
    change it there in the same commit — quoteCheck compares the two and a
    mismatch makes it refuse the payment outright. */
 const RETURN_DISCOUNT = 0.10;
-function returnTransfer(fare) { return Math.round(fare * 2 * (1 - RETURN_DISCOUNT)); }
+/* Both legs less the return discount. A return from a different address
+   (13 Dec 2026) prices each leg on its own one-way fare; with no second fare
+   the return leg is the outbound one, and (f + f) is exactly f * 2 in
+   floating point, so every ordinary return keeps its price to the dollar. */
+function returnTransfer(out, ret = out) { return Math.round((out + ret) * (1 - RETURN_DISCOUNT)); }
+
+/* ---- Return from a different address (Aman, 13 Dec 2026) -----------------
+   Optional. A booking may name where the return leg starts and ends -
+   returnPickup / returnDropoff (place names, the same list as pickup and
+   dropoff) and returnPickupAddress / returnDropoffAddress (street lines).
+   Absent, empty, or the same as the reverse of the outbound, it is the
+   reverse of the outbound exactly as before: nothing is stored, sent or
+   priced again, so every existing row, payment link and old cached page
+   behaves as it always has. */
+const sameText = (a, b) => String(a == null ? "" : a).trim().toLowerCase() === String(b == null ? "" : b).trim().toLowerCase();
+const RETURN_ROUTE_KEYS = ["returnPickup", "returnDropoff", "returnPickupAddress", "returnDropoffAddress", "returnP2p", "returnKm"];
+const cleanPlace = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, 120);
+function returnEnds(b) {
+  const addr = tripAddresses(b || {});
+  const outPu = String((b && b.pickup) || ""), outDo = String((b && b.dropoff) || "");
+  const rpu = cleanPlace(b && b.returnPickup), rdo = cleanPlace(b && b.returnDropoff);
+  const rpuA = cleanAddr(b && b.returnPickupAddress), rdoA = cleanAddr(b && b.returnDropoffAddress);
+  const pickup = rpu || outDo, dropoff = rdo || outPu;
+  /* the reverse street address carries over only where the place is the same */
+  const pickupAddress = rpuA || (sameText(pickup, outDo) ? addr.dro : "");
+  const dropoffAddress = rdoA || (sameText(dropoff, outPu) ? addr.pu : "");
+  const differs = !sameText(pickup, outDo) || !sameText(dropoff, outPu) ||
+    (!!rpuA && !sameText(rpuA, addr.dro)) || (!!rdoA && !sameText(rdoA, addr.pu));
+  return differs ? { pickup, dropoff, pickupAddress, dropoffAddress, differs: true }
+    : { pickup: outDo, dropoff: outPu, pickupAddress: addr.dro, dropoffAddress: addr.pu, differs: false };
+}
 
 /* A booking is only a return when it carries its own return date. */
 function returnLeg(b) {
@@ -814,7 +854,32 @@ function returnLeg(b) {
        a different flight from the outbound one, and it is the one dispatch
        needs to track. Optional; bounded because it lands in Stripe metadata. */
     flight: String((b && b.returnFlight) || "").trim().slice(0, 40),
+    /* where the return leg starts and ends: the reverse unless differs */
+    ...returnEnds(b),
   };
+}
+
+/* Tidies the return route on a booking as it comes in, and drops it when it
+   is not a different route at all (no return, or the reverse of the outbound
+   typed out again), so it is never stored or sent. */
+function normaliseReturnRoute(b) {
+  if (!b || typeof b !== "object") return b;
+  if (!RETURN_ROUTE_KEYS.some((k) => b[k] != null && b[k] !== "")) {
+    RETURN_ROUTE_KEYS.forEach((k) => { if (k in b) delete b[k]; });
+    return b;
+  }
+  const ret = returnLeg(b);
+  if (!ret || !ret.differs) {
+    RETURN_ROUTE_KEYS.forEach((k) => { delete b[k]; });
+    return b;
+  }
+  if (b.returnPickup != null) b.returnPickup = cleanPlace(b.returnPickup);
+  if (b.returnDropoff != null) b.returnDropoff = cleanPlace(b.returnDropoff);
+  if (b.returnPickupAddress != null) b.returnPickupAddress = cleanAddr(b.returnPickupAddress);
+  if (b.returnDropoffAddress != null) b.returnDropoffAddress = cleanAddr(b.returnDropoffAddress);
+  if (b.returnP2p != null && typeof b.returnP2p !== "object") delete b.returnP2p;
+  if (b.returnKm != null && typeof b.returnKm !== "object") delete b.returnKm;
+  return b;
 }
 
 /* Dates are ISO, so a string compare is a date compare. */
@@ -827,7 +892,57 @@ function returnProblem(b, ret) {
     return "The return trip has to be after the outbound one.";
   }
   if (leadTimeShortfall(ret.date, ret.time) !== null) return LEAD_TIME_ERROR;
+  if (ret.differs) {
+    if (b.hourly) return "A return from a different address can't be added to hourly hire. Please book the return as its own trip.";
+    if (!ret.pickup || !ret.dropoff) return "Please choose where the return trip starts and ends.";
+    /* the same suburb at both ends is a trip only with two street addresses apart */
+    if (sameText(ret.pickup, ret.dropoff) && (!ret.pickupAddress || !ret.dropoffAddress || sameText(ret.pickupAddress, ret.dropoffAddress))) {
+      return "The return pick-up and drop-off are the same place.";
+    }
+  }
   return null;
+}
+const RETURN_QUOTE_ERROR = "This return route or vehicle needs a manual quote — please email or call us, or book the return as its own trip.";
+
+/* The return leg's own one-way fare, by the same engine as a one-way trip:
+   the zone tables (cruise +$25 included), point to point, or by distance to
+   the airport. An ordinary return is never measured or priced again - its
+   return leg is the outbound fare. Priced on a COPY: the p2p and km modules
+   write kmRoad on the object they are given, and stops belong to the
+   outbound only. The page's point-to-point ends must be the named return
+   places (the km module already insists on that for its place). null means
+   the return leg cannot be priced here - quoted by hand, as for any route.
+   opts.p2pByName: price two named suburbs point to point by name when no
+   block was sent, exactly as the office form prices its outbound leg (the
+   suburb names, never the street lines, so a return address typed or
+   corrected later never moves the price). */
+async function returnFareFor(b, ret, outFare, opts) {
+  if (!ret) return null;
+  if (!ret.differs) return outFare;
+  if (b && b.hourly) return null;
+  const leg = { pickup: ret.pickup, dropoff: ret.dropoff, vehicle: b && b.vehicle };
+  const rp = b && b.returnP2p, rk = b && b.returnKm;
+  if (rp && typeof rp === "object") {
+    const pu = rp.pickup || {}, dro = rp.dropoff || {};
+    if (!sameText(pu.suburb || pu.locality, ret.pickup) || !sameText(dro.suburb || dro.locality, ret.dropoff)) return null;
+    leg.p2p = {
+      pickup: { suburb: ret.pickup, address: pu.address, lat: pu.lat, lng: pu.lng },
+      dropoff: { suburb: ret.dropoff, address: dro.address, lat: dro.lat, lng: dro.lng },
+    };
+  } else if (rk && typeof rk === "object") {
+    leg.km = { place: rk.place && typeof rk.place === "object" ? { ...rk.place } : rk.place };
+  }
+  let fare = await baseFareForBooking(leg);
+  if (fare == null && !leg.p2p && !leg.km && opts && opts.p2pByName && !isHubPlace(ret.pickup) && !isHubPlace(ret.dropoff)) {
+    const byName = { pickup: ret.pickup, dropoff: ret.dropoff, vehicle: leg.vehicle, p2p: {
+      pickup: { suburb: ret.pickup, address: ret.pickup + ", QLD, Australia" },
+      dropoff: { suburb: ret.dropoff, address: ret.dropoff + ", QLD, Australia" },
+    } };
+    fare = await baseFareForBooking(byName);
+    if (fare != null && byName.kmRoad) leg.kmRoad = byName.kmRoad;
+  }
+  if (fare != null && leg.kmRoad) ret.kmRoad = leg.kmRoad;
+  return fare;
 }
 
 /* "1) Hilton Surfers Paradise  2) ..." for the PDF and the guest email, with
@@ -841,16 +956,23 @@ function stopsText(b, sep) {
 
 /* ret.noDiscount: both legs at the full fare - commission agencies (Aman,
    23 Oct 2026: "we are already giving them percentage commission"). */
+/* ret.fare: the return leg's own one-way fare, for a return from a different
+   address (returnFareFor). An ordinary return's second leg is `fare`, and a
+   0 fare is the office's agreed-price placeholder - never a base for a
+   return fare - so both legs are 0 there and the fare lines are stripped. */
 function bookingSummary(b, fare, seats, trailer, ret) {
   const legs = ret ? 2 : 1;
   const fullReturn = !!(ret && ret.noDiscount);
-  const transfer = ret ? (fullReturn ? fare * 2 : returnTransfer(fare)) : fare;
+  const differs = !!(ret && ret.differs);
+  const retFare = !ret ? 0 : fare === 0 ? 0
+    : differs && ret.fare != null && Number.isFinite(Number(ret.fare)) ? Number(ret.fare) : fare;
+  const transfer = ret ? (fullReturn ? fare + retFare : returnTransfer(fare, retFare)) : fare;
   const extras = (seats * CHILD_SEAT_PRICE + (trailer ? TRAILER_PRICE : 0)) * legs;
   /* Stops on the way: outbound only, added once, never discounted. */
   const stops = Array.isArray(b.stops) ? b.stops.filter((s) => s && (s.address || s.suburb)) : [];
   const stopsExtra = stops.length ? Math.max(0, Math.round(Number(b.stopsExtra) || 0)) : 0;
   const total = transfer + extras + stopsExtra;
-  const saved = ret ? fare * 2 - transfer : 0;
+  const saved = ret ? fare + retFare - transfer : 0;
   const stopLines = stops.length ? [
     `Stops on the way${ret ? " (outbound)" : ""}: ` + stops.map((s, i) => `${i + 1}) ${s.address || s.suburb}`).join("; "),
   ] : [];
@@ -864,12 +986,23 @@ function bookingSummary(b, fare, seats, trailer, ret) {
   const hourlyLines = hrs ? [
     `Hire: ${isCharterHire(b) ? "CHARTER" : "BY THE HOUR"} — ${hrs} hours as directed from ${b.time}`,
   ] : [];
+  /* A return from a different address adds its own lines, and only then, so
+     the text of every one-way and ordinary return is exactly as it was. */
+  const routeLines = differs ? [
+    `Return route: ${ret.pickup} to ${ret.dropoff}`,
+    ...(ret.pickupAddress ? [`Return pick-up address: ${ret.pickupAddress}`] : []),
+    ...(ret.dropoffAddress ? [`Return drop-off address: ${ret.dropoffAddress}`] : []),
+  ] : [];
   const returnLines = ret ? [
     `Trip: RETURN`,
     `Return date: ${ret.date}`,
     `Return pick-up time: ${ret.time}`,
     `Return flight: ${ret.flight || "-"}`,
-    fullReturn ? `Return fare: $${transfer} for both legs (2 x $${fare}, agency rate - no return discount)`
+    ...routeLines,
+    differs
+      ? (fullReturn ? `Return fare: $${transfer} for both legs ($${fare} out + $${retFare} back, agency rate - no return discount)`
+        : `Return fare: $${transfer} for both legs ($${fare} out + $${retFare} back, saved $${saved}, ${Math.round(RETURN_DISCOUNT * 100)}% off)`)
+      : fullReturn ? `Return fare: $${transfer} for both legs (2 x $${fare}, agency rate - no return discount)`
       : `Return fare: $${transfer} for both legs (saved $${saved}, ${Math.round(RETURN_DISCOUNT * 100)}% off)`,
   ] : [];
   return {
@@ -878,6 +1011,10 @@ function bookingSummary(b, fare, seats, trailer, ret) {
     transfer,
     saved,
     stopsExtra,
+    /* the two legs' one-way fares (the same unless the return differs) */
+    outFare: fare,
+    retFare,
+    returnDiffers: differs,
     text: [
       `Booking reference: ${b.ref || "-"}`,
       `Route: ${b.pickup} -> ${b.dropoff}`,
@@ -984,6 +1121,11 @@ app.post("/request-booking", async (req, res) => {
     const ret = returnLeg(b);
     const retErr = returnProblem(b, ret);
     if (retErr) return res.status(400).json({ error: retErr });
+    /* a return from a different address: its own leg priced on its own */
+    if (ret && ret.differs) {
+      ret.fare = await returnFareFor(b, ret, fare);
+      if (ret.fare == null) return res.status(400).json({ error: RETURN_QUOTE_ERROR });
+    }
     b.ref = makeRef(b.date);
     const s = bookingSummary(b, fare, seats, trailer, ret);
     const mismatch = quoteCheck(b, s.total);
@@ -1175,6 +1317,12 @@ app.post("/create-checkout", async (req, res) => {
     const ret = returnLeg(b);
     const retErr = returnProblem(b, ret);
     if (retErr) return res.status(400).json({ error: retErr });
+    /* a return from a different address: its own leg priced on its own, and
+       a leg that cannot be priced here is not paid for online */
+    if (ret && ret.differs) {
+      ret.fare = await returnFareFor(b, ret, fare);
+      if (ret.fare == null) return res.status(400).json({ error: RETURN_QUOTE_ERROR });
+    }
     /* Reuse the reference the guest already holds when this is the same trip
        they asked about earlier. Without it, someone who sends a request and
        then pays on the site ends up with two references for one journey, and
@@ -1184,6 +1332,8 @@ app.post("/create-checkout", async (req, res) => {
     if (portal && portal.findOpenWebBooking) {
       ref = await portal.findOpenWebBooking({
         email: b.email, pickup: b.pickup, dropoff: b.dropoff, date: b.date, time: b.time,
+        /* a changed return route is a different trip: never the old reference */
+        returnRoute: ret && ret.differs ? ret : null,
       }).catch((e) => { console.error("ref reuse lookup failed:", e.message); return null; });
     }
     if (!ref) ref = makeRef(b.date);
@@ -1204,7 +1354,7 @@ app.post("/create-checkout", async (req, res) => {
           to: BOOKINGS_EMAIL,
           subject: `PRICE MISMATCH blocked a payment: ${b.pickup} -> ${b.dropoff}`,
           text: `${quotedGuard.note}\n\nThe guest was NOT charged and has been asked to call.\n` +
-                `Route: ${b.pickup} -> ${b.dropoff}\nVehicle: ${b.vehicle}\n` +
+                `Route: ${b.pickup} -> ${b.dropoff}\n` + (ret && ret.differs ? `Return route: ${ret.pickup} to ${ret.dropoff}\n` : "") + `Vehicle: ${b.vehicle}\n` +
                 `Date: ${b.date} ${b.time}\nName: ${b.name}\nPhone: ${b.phone}\nEmail: ${b.email}\n`,
         }).catch((e) => console.error("mismatch alert failed:", e.message));
       }
@@ -1230,7 +1380,7 @@ app.post("/create-checkout", async (req, res) => {
             ? `From ${b.pickup}, as directed · ${b.date} ${b.time} · ${hourlyHours(b)} h · Ref ${ref}`
             : ret
             ? `Out ${b.pickup} → ${b.dropoff} · ${b.date} ${b.time}. ` +
-              `Back ${b.dropoff} → ${b.pickup} · ${ret.date} ${ret.time}. ` +
+              `Back ${ret.differs ? ret.pickup : b.dropoff} → ${ret.differs ? ret.dropoff : b.pickup} · ${ret.date} ${ret.time}. ` +
               `Includes ${Math.round(RETURN_DISCOUNT * 100)}% return discount ` +
               `(saved $${summary.saved}) · Ref ${ref}`
             : `${b.pickup} → ${b.dropoff} · ${b.date} ${b.time} · Ref ${ref}`,
@@ -1304,6 +1454,18 @@ app.post("/create-checkout", async (req, res) => {
         return_date: ret ? ret.date : "",
         return_time: ret ? ret.time : "",
         return_flight: ret ? ret.flight : "",
+        /* a return from a different address (13 Dec 2026): its two ends, and
+           the two legs' fares for the stored split. Sent only when the return
+           differs, so an ordinary booking's Stripe metadata is exactly as before;
+           with no return_pickup key the webhook reads the stored row (NULL route
+           = the reverse). */
+        ...(ret && ret.differs ? {
+          return_pickup: String(ret.pickup).slice(0, 120),
+          return_dropoff: String(ret.dropoff).slice(0, 120),
+          return_pu_address: String(ret.pickupAddress || "").slice(0, 300),
+          return_do_address: String(ret.dropoffAddress || "").slice(0, 300),
+          return_fares: summary.outFare + "/" + summary.retFare,
+        } : {}),
         passenger_name: String(b.name || ""), phone: String(b.phone || ""),
         pickup_address: String(b.address || ""),
         /* the two ends' street addresses on their own (20 Oct 2026) */
@@ -1341,6 +1503,12 @@ app.post("/stripe-webhook", async (req, res) => {
         notes: m.notes, paid: true,
         returnDate: m.return_date || "", returnTime: m.return_time || "",
         returnFlight: m.return_flight || "",
+        /* a return from a different address; absent for an ordinary return, so
+           everything handed on (Zapier, the row) is exactly as before */
+        ...(m.return_pickup ? { returnPickup: m.return_pickup } : {}),
+        ...(m.return_dropoff ? { returnDropoff: m.return_dropoff } : {}),
+        ...(m.return_pu_address ? { returnPickupAddress: m.return_pu_address } : {}),
+        ...(m.return_do_address ? { returnDropoffAddress: m.return_do_address } : {}),
         hourly: m.hours ? { hours: parseInt(m.hours, 10) } : undefined,
         kmRoad: parseInt(m.km_road, 10) || undefined,
         stops: m.stops ? String(m.stops).split(" | ").filter(Boolean).map((a) => ({ address: a })) : undefined,
@@ -1451,20 +1619,37 @@ app.post("/stripe-webhook", async (req, res) => {
          in its metadata, so a paid return printed as a one-way at the return
          price. The stored row is the authority whenever the metadata is
          silent on the return. */
-      if (!b.returnDate && b.ref && portal && typeof portal.getWebBooking === "function") {
+      /* The return route the same way (13 Dec 2026): the route keys are sent
+         only for a return from a different address. With no return_pickup key
+         (an ordinary booking, or one made before the route existed) the stored
+         row says where the return leg goes; its route is NULL for the reverse. */
+      const legacyRoute = !("return_pickup" in m) && !("return_dropoff" in m);
+      let rowSplit = null;
+      if ((!b.returnDate || legacyRoute) && b.ref && portal && typeof portal.getWebBooking === "function") {
         const row = await portal.getWebBooking(b.ref).catch(() => null);
-        if (row && row.return_date_text) {
-          b.returnDate = row.return_date_text;
-          b.returnTime = row.return_time || "";
-          b.returnFlight = row.return_flight || "";
+        if (!b.returnDate) {
+          if (row && row.return_date_text) {
+            b.returnDate = row.return_date_text;
+            b.returnTime = row.return_time || "";
+            b.returnFlight = row.return_flight || "";
+          }
+          /* the same for the two street addresses on links made before they
+             were carried in the metadata */
+          if (row && !b.pickupAddress && !b.dropoffAddress) {
+            b.pickupAddress = row.pu_address || "";
+            b.dropoffAddress = row.do_address || "";
+          }
         }
-        /* the same for the two street addresses on links made before they
-           were carried in the metadata */
-        if (row && !b.pickupAddress && !b.dropoffAddress) {
-          b.pickupAddress = row.pu_address || "";
-          b.dropoffAddress = row.do_address || "";
+        if (legacyRoute && row && b.returnDate && (row.return_pickup || row.return_dropoff)) {
+          b.returnPickup = row.return_pickup || "";
+          b.returnDropoff = row.return_dropoff || "";
+          b.returnPickupAddress = row.return_pu_address || "";
+          b.returnDropoffAddress = row.return_do_address || "";
+          if (row.return_cents != null && row.total_cents > row.return_cents) rowSplit = [row.total_cents - row.return_cents, row.return_cents];
         }
       }
+      /* the stored split between the legs, from the two fares this session priced */
+      const fares = /^(\d+)\/(\d+)$/.exec(String(m.return_fares || ""));
       /* Stripe's amount_total is the figure actually charged, so it already has
          any promotion code taken off. That makes it the only number worth
          printing here, and the reason the fare lines below are stripped out
@@ -1475,6 +1660,8 @@ app.post("/stripe-webhook", async (req, res) => {
         .replace(/^Fare: \$0 (one-way|for \d+ hours.*)\n/m, "")
         .replace(/^Return fare: .*\n/m, "")
         .replace(/TOTAL: \$\d+/, `TOTAL: $${total} (PAID)`) };
+      /* the two legs' shares, for the row's return_cents (the paid total is Stripe's) */
+      if (ret && ret.differs) s.returnSplit = fares ? [+fares[1], +fares[2]] : rowSplit || undefined;
       const pdf = await bookingPdf(b, s).catch((e) => { console.error("PDF failed:", e.message); return null; });
       const aff = affiliates && m.affiliate ? await affiliates.resolve(m.affiliate, null, b).catch(() => null) : null;
       if (mailer) {
@@ -1535,6 +1722,9 @@ portal = require("./agent-portal")({
      that drifts. fareForBooking is read at call time, so it sees the
      point-to-point module mounted further down. */
   bookingPdf, bookingEmailHtml, guestAttachments, fareForBooking, returnLeg, hourlyHours, normaliseAddresses, COMPANY,
+  /* a return from a different address (13 Dec 2026): the same leg pricer,
+     checks and formula the website uses */
+  returnFareFor, returnProblem, returnTransfer, RETURN_DISCOUNT, RETURN_QUOTE_ERROR,
   HUB_NAMES: [OOL, BNE, CRUISE],
   PLACES_FOR_AGENTS: AGENT_PLACES,
 });
@@ -1711,6 +1901,9 @@ try {
   ops = require("./ops")({
     app, pool: portal && portal.pool, requireAdmin: portal && portal.requireAdmin,
     VEHICLES, makeRef, mailer, BOOKINGS_EMAIL,
+    /* the airports and the cruise terminal: which end of a leg a single
+       street address belongs to */
+    HUBS: [OOL, BNE, CRUISE],
   });
 } catch (err) {
   console.error("Ops not mounted (bookings unaffected):", err.message);

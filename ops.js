@@ -215,6 +215,24 @@ module.exports = function installOps(ctx) {
       ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS hire_hours    INTEGER;
       ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS stops         TEXT;
     `).catch((e) => console.error("ops: agent_bookings v2 columns:", e.message));
+    /* A return from a different address (13 Dec 2026), and the two street
+       addresses the board now reads per leg (agent-portal.js adds them too).
+       NULL is the reverse of the outbound, exactly as before. */
+    await pool.query(`
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS pu_address        TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS do_address        TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_pickup     TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_dropoff    TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_pu_address TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_do_address TEXT;
+      ALTER TABLE web_bookings ADD COLUMN IF NOT EXISTS return_cents      INTEGER;
+    `).catch((e) => console.error("ops: web_bookings return route:", e.message));
+    await pool.query(`
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_pickup  TEXT;
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_dropoff TEXT;
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_address TEXT;
+      ALTER TABLE agent_bookings ADD COLUMN IF NOT EXISTS return_cents   INTEGER;
+    `).catch((e) => console.error("ops: agent_bookings return route:", e.message));
   }
 
   /* ---- reading every booking source as legs ------------------------------
@@ -225,13 +243,15 @@ module.exports = function installOps(ctx) {
     to_char(pickup_date, 'YYYY-MM-DD') AS d, pickup_time AS t,
     to_char(return_date, 'YYYY-MM-DD') AS rd, return_time AS rt, return_flight AS rf,
     hire_hours, passenger_name, passenger_phone, passenger_email, flight, address, notes,
-    pax, child_seats, trailer, total_cents, status, balance_cents, stops, aff_code`;
+    pax, child_seats, trailer, total_cents, status, balance_cents, stops, aff_code,
+    pu_address, do_address, return_pickup, return_dropoff, return_pu_address, return_do_address, return_cents`;
   const AGENT_COLS = `a.ref, a.pickup, a.dropoff, a.vehicle,
     to_char(a.pickup_date, 'YYYY-MM-DD') AS d, a.pickup_time AS t,
     a.passenger_name, a.passenger_phone, a.passenger_email, a.flight, a.address, a.notes,
     a.pax, a.child_seats, a.trailer, a.total_cents, a.status, a.agent_code, g.name AS agent_name,
     a.client_ref AS account_ref, to_char(a.return_date, 'YYYY-MM-DD') AS rd, a.return_time AS rt,
-    a.return_flight AS rf, a.hire_hours, a.stops`;
+    a.return_flight AS rf, a.hire_hours, a.stops,
+    a.return_pickup, a.return_dropoff, a.return_address, a.return_cents`;
   const JOB_COLS = `ref, account, account_ref, pickup, dropoff, vehicle,
     to_char(pickup_date, 'YYYY-MM-DD') AS d, pickup_time AS t,
     to_char(return_date, 'YYYY-MM-DD') AS rd, return_time AS rt, return_flight AS rf,
@@ -248,9 +268,62 @@ module.exports = function installOps(ctx) {
     } catch (e) { return []; }
   }
 
+  /* ---- where each leg starts and ends, as street lines --------------------
+     The outbound's two ends are the two stored addresses when the booking
+     has them; otherwise the one address belongs to the end that is not the
+     airport (the website's own rule). Neither end an airport and only one
+     address: it can't be told which end it is (`either`). "" = not known. */
+  const HUB_SET = new Set(ctx.HUBS || []);
+  const isHubPlace = (p) => HUB_SET.has(String(p || "").trim()) || /airport|cruise terminal/i.test(String(p || ""));
+  const sameText = (a, b) => String(a == null ? "" : a).trim().toLowerCase() === String(b == null ? "" : b).trim().toLowerCase();
+  const clean = (v) => String(v == null ? "" : v).trim();
+  /* one address at whichever end of (a -> b) is not an airport */
+  function placeAddress(addr, a, b, hours) {
+    if (!addr) return { pu: "", dro: "", either: "" };
+    if (hours) return { pu: addr, dro: "", either: "" };
+    if (isHubPlace(a) && !isHubPlace(b)) return { pu: "", dro: addr, either: "" };
+    if (isHubPlace(b) && !isHubPlace(a)) return { pu: addr, dro: "", either: "" };
+    return { pu: "", dro: "", either: addr };
+  }
+  function outEndsOfRow(r) {
+    const pu = clean(r.pu_address), dro = clean(r.do_address);
+    if (pu || dro) return { pu, dro, either: "" };
+    return placeAddress(clean(r.address), r.pickup, r.dropoff, r.hire_hours);
+  }
+  /* A return from a different address (13 Dec 2026). The same fallback rule
+     as the website's returnLeg: return_pickup || dropoff, return_dropoff ||
+     pickup; a reverse street address carries over only to an end that is the
+     same place. Account jobs have no return-route columns: always the reverse. */
+  function returnEndsOfRow(r, source) {
+    const o = outEndsOfRow(r);
+    const rp = clean(r.return_pickup), rd = clean(r.return_dropoff);
+    const differs = !!(rp || rd || clean(r.return_pu_address) || clean(r.return_do_address) || clean(r.return_address));
+    if (!differs) return { pickup: r.dropoff, dropoff: r.pickup, pu: o.dro, dro: o.pu, either: o.either, differs: false };
+    const pickup = rp || r.dropoff, dropoff = rd || r.pickup;
+    const carryPu = sameText(pickup, r.dropoff) ? o.dro : "", carryDo = sameText(dropoff, r.pickup) ? o.pu : "";
+    if (source === "agent") {
+      /* an agency gives one street address per leg, as on the outbound */
+      const ra = clean(r.return_address);
+      /* the portal's point-to-point line "From X to Y" is both ends' streets */
+      const ft = /^From (.+) to (.+)$/i.exec(ra);
+      if (ft && !isHubPlace(pickup) && !isHubPlace(dropoff)) return { pickup, dropoff, pu: ft[1].trim(), dro: ft[2].trim(), either: "", differs: true };
+      const a = placeAddress(ra, pickup, dropoff, false);
+      return { pickup, dropoff, pu: a.pu || (a.either ? "" : carryPu), dro: a.dro || (a.either ? "" : carryDo), either: a.either, differs: true };
+    }
+    return { pickup, dropoff, pu: clean(r.return_pu_address) || carryPu, dro: clean(r.return_do_address) || carryDo, either: "", differs: true };
+  }
+  /* the single line the board, the driver and WhatsApp show for a leg */
+  const legAddress = (e) => e.either || [e.pu && !isHubPlace(e.pickup) ? e.pu : "", e.dro && !isHubPlace(e.dropoff) ? e.dro : ""].filter(Boolean).join(" to ");
+
   function legsOf(r, source) {
     const total = source === "account" ? (r.price_cents || 0) : (r.total_cents || 0);
     const hasRet = !!(r.rd && r.rt);
+    /* Each leg's share of the price: the stored return share when the return
+       has its own fare (a different return route), else half each as before. */
+    const rc = hasRet && r.return_cents != null && Number(r.return_cents) > 0 && Number(r.return_cents) < total ? Number(r.return_cents) : null;
+    const half = Math.round(total / (hasRet ? 2 : 1)) / 100;
+    const o = outEndsOfRow(r);
+    const re = hasRet ? returnEndsOfRow(r, source) : null;
     const base = {
       ref: r.ref, source,
       account: source === "agent" ? (r.agent_name || r.agent_code || "Agent")
@@ -262,14 +335,29 @@ module.exports = function installOps(ctx) {
       guest: r.passenger_name || "", phone: r.passenger_phone || "", email: r.passenger_email || "",
       address: r.address || "", notes: r.notes || "",
       hours: r.hire_hours || null,
-      price: Math.round(total / (hasRet ? 2 : 1)) / 100,
+      price: half,
+      /* the whole booking's amount, whatever the split between the legs */
+      bookingTotal: total / 100,
       balance: r.balance_cents ? r.balance_cents / 100 : 0,
       isReturn: hasRet,
+      /* the return leg goes somewhere other than back the same way */
+      returnDiffers: !!(re && re.differs),
       needsReview: !!r.needs_review, sourceNote: r.source_note || "",
       referral: r.aff_code || null,
     };
-    const out = [{ ...base, leg: "out", date: r.d, time: r.t, from: r.pickup, to: r.dropoff, flight: r.flight || "", stops: stopList(r.stops) }];
-    if (hasRet) out.push({ ...base, stops: [], leg: "ret", date: r.rd, time: r.rt, from: r.dropoff, to: r.pickup, flight: r.rf || "" });
+    /* puAddress / doAddress: the street address at each end of the leg, for the
+       driver's map links ("" = the place name will do). Where it can't be told
+       which end the one address is, the outbound keeps it at the pick-up and an
+       ordinary return at the drop-off, as the driver's page always opened it. */
+    const out = [{ ...base, leg: "out", date: r.d, time: r.t, from: r.pickup, to: r.dropoff, flight: r.flight || "", stops: stopList(r.stops),
+      price: rc != null ? (total - rc) / 100 : half, puAddress: o.pu || o.either, doAddress: o.dro }];
+    if (hasRet) {
+      out.push(re.differs
+        ? { ...base, stops: [], leg: "ret", date: r.rd, time: r.rt, from: re.pickup, to: re.dropoff, flight: r.rf || "",
+            price: rc != null ? rc / 100 : half, address: legAddress(re), puAddress: re.pu || re.either, doAddress: re.dro }
+        : { ...base, stops: [], leg: "ret", date: r.rd, time: r.rt, from: r.dropoff, to: r.pickup, flight: r.rf || "",
+            price: rc != null ? rc / 100 : half, puAddress: re.pu, doAddress: re.dro || re.either });
+    }
     return out;
   }
 
@@ -929,6 +1017,8 @@ module.exports = function installOps(ctx) {
           childSeats: l.childSeats, trailer: l.trailer, address: l.address, notes: l.notes,
           vehicleClass: l.vehicleClass, vehicleLabel: l.vehicleLabel, officeNote: l.officeNote, stops: l.stops || [],
           pay: l.driverPay, status: l.status,
+          /* the street address at each end of this leg, for the map links */
+          puAddress: l.puAddress || "", doAddress: l.doAddress || "",
         })),
       });
     } catch (err) {

@@ -88,7 +88,10 @@ module.exports = function installTripConfirm(ctx) {
       ["Pick-up", j.pickup],
       ...stopList(j.stops).map((s, i) => [`Stop ${i + 1}`, s]),
       [hrs ? "Finishes" : "Drop-off", j.dropoff || "As directed"],
-      ret ? ["Return journey", `${j.dropoff} back to ${j.pickup}`] : null,
+      /* a return from a different address names its own two ends (13 Dec 2026);
+         a job without them is the outbound reversed, as before */
+      ret && (j.return_pickup || j.return_dropoff) ? ["Return journey", `${j.return_pickup || j.dropoff} to ${j.return_dropoff || j.pickup}`]
+        : ret ? ["Return journey", `${j.dropoff} back to ${j.pickup}`] : null,
       j.address ? ["Address / hotel", j.address] : null,
       extras ? ["Extras" + (ret ? " (each leg)" : ""), extras] : null,
       j.notes ? ["Notes", String(j.notes)] : null,
@@ -100,8 +103,9 @@ module.exports = function installTripConfirm(ctx) {
     const n = jobs.length;
     const dates = jobs.map((j) => j.d).sort();
     /* meet & greet is about being collected, so only a pick-up there counts */
-    const air = jobs.some((j) => isAirport(j.pickup) || (j.rd && isAirport(j.dropoff)));
-    const cruise = jobs.some((j) => isCruise(j.pickup) || (j.rd && isCruise(j.dropoff)));
+    /* the return leg is collected where it starts: the outbound drop-off unless the return differs */
+    const air = jobs.some((j) => isAirport(j.pickup) || (j.rd && isAirport(j.return_pickup || j.dropoff)));
+    const cruise = jobs.some((j) => isCruise(j.pickup) || (j.rd && isCruise(j.return_pickup || j.dropoff)));
     const good = [
       air ? "Meet & greet: at the airport your chauffeur waits in arrivals with a name board." : null,
       air ? "We track your flight, so a delay never leaves you without a car." : null,
