@@ -11,8 +11,13 @@
  *  - The 53-seat coach is NOT here: it stays quote only (Aman).
  *  - Vehicles: the card's Sedan / 6 / 10 / 14 / 21 seat columns. SUV takes the
  *    Sedan price, People Mover the 6-seater, the Sprinters the 10 and 14
- *    seaters, and the two luxury classes the Sedan / 6-seater price plus the
- *    card's 10% luxury surcharge. The 21-seat mini bus is bookable on the
+ *    seaters, and the Luxury Sedan the Sedan price plus the card's 10% luxury
+ *    surcharge. The Luxury Minivan is the 6-seater price plus 10%, except on
+ *    the transfers and theme-park returns, which carry their own Luxury
+ *    Minivan price (`lm`; Aman, 13 Dec 2026, the website's rule: the old price
+ *    + $10 or a third of the way from People Mover to Sprinter 10, whichever
+ *    is more, but never above the Sprinter 10 or the public website fare for
+ *    any hotel the row covers). The 21-seat mini bus is bookable on the
  *    card only (Aman: "also make 21 Seater bookable"); the 18-seat Sprinter
  *    has no card price and stays quote only.
  *  - Surcharges (Aman: added automatically): +25% on 25 and 26 December and
@@ -57,13 +62,13 @@ module.exports = function rateCard(opts) {
 
   /* one-way transfers, either direction */
   const ROUTES = [
-    { id: "ool-surfers", a: "ool", b: "surfers", p: [110, 130, 180, 250, 345] },
-    { id: "bne-city", a: "bne", b: "city", p: [85, 110, 150, 200, 350] },
-    { id: "bne-surfers", a: "bne", b: "surfers", p: [230, 260, 330, 440, 480] },
+    { id: "ool-surfers", a: "ool", b: "surfers", p: [110, 130, 180, 250, 345], lm: 150 },
+    { id: "bne-city", a: "bne", b: "city", p: [85, 110, 150, 200, 350], lm: 131 },
+    { id: "bne-surfers", a: "bne", b: "surfers", p: [230, 260, 330, 440, 480], lm: 296 },
     { id: "surfers-city", a: "surfers", b: "city", p: [230, 260, 330, 440, 480] },
-    { id: "wharf-bne", a: "wharf", b: "bne", p: [85, 110, 150, 200, 350] },
-    { id: "wharf-surfers", a: "wharf", b: "surfers", p: [230, 260, 330, 440, 550] },
-    { id: "wharf-city", a: "wharf", b: "city", p: [85, 110, 150, 200, 350] },
+    { id: "wharf-bne", a: "wharf", b: "bne", p: [85, 110, 150, 200, 350], lm: 131 },
+    { id: "wharf-surfers", a: "wharf", b: "surfers", p: [230, 260, 330, 440, 550], lm: 296 },
+    { id: "wharf-city", a: "wharf", b: "city", p: [85, 110, 150, 200, 350], lm: 131 },
   ].map((r) => ({ ...r, label: `${NAMES[r.a]} ↔ ${NAMES[r.b]}` }));
 
   /* the card's packages, picked from a list on the agent page */
@@ -72,11 +77,11 @@ module.exports = function rateCard(opts) {
     { id: "ool-surfers-8h", group: "Airport to Surfers, hours included", kind: "pkg", from: OOL, hours: 8, label: "Gold Coast Airport → Surfers hotel, 8 hours included", p: [690, 810, 890, 1050, 1100] },
     { id: "bne-surfers-4h", group: "Airport to Surfers, hours included", kind: "pkg", from: BNE, hours: 4, label: "Brisbane Airport → Surfers hotel, 4 hours included", p: [450, 500, 600, 720, 720] },
     { id: "bne-surfers-8h", group: "Airport to Surfers, hours included", kind: "pkg", from: BNE, hours: 8, label: "Brisbane Airport → Surfers hotel, 8 hours included", p: [780, 850, 960, 1000, 1040] },
-    { id: "park-seaworld", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Sea World, Main Beach", label: "Surfers hotel ⇄ Sea World, return", p: [150, 180, 200, 270, 480] },
-    { id: "park-movieworld", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Warner Bros. Movie World, Oxenford", label: "Surfers hotel ⇄ Movie World, return", p: [190, 200, 260, 340, 580] },
-    { id: "park-wetnwild", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Wet'n'Wild Gold Coast, Oxenford", label: "Surfers hotel ⇄ Wet'n'Wild, return", p: [190, 200, 260, 340, 580] },
-    { id: "park-dreamworld", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Dreamworld, Coomera", label: "Surfers hotel ⇄ Dreamworld, return", p: [220, 240, 330, 400, 600] },
-    { id: "park-currumbin", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Currumbin Wildlife Sanctuary, Currumbin", label: "Surfers hotel ⇄ Currumbin Wildlife Sanctuary, return", p: [195, 240, 310, 410, 580] },
+    { id: "park-seaworld", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Sea World, Main Beach", label: "Surfers hotel ⇄ Sea World, return", p: [150, 180, 200, 270, 480], lm: 200 },
+    { id: "park-movieworld", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Warner Bros. Movie World, Oxenford", label: "Surfers hotel ⇄ Movie World, return", p: [190, 200, 260, 340, 580], lm: 230 },
+    { id: "park-wetnwild", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Wet'n'Wild Gold Coast, Oxenford", label: "Surfers hotel ⇄ Wet'n'Wild, return", p: [190, 200, 260, 340, 580], lm: 230 },
+    { id: "park-dreamworld", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Dreamworld, Coomera", label: "Surfers hotel ⇄ Dreamworld, return", p: [220, 240, 330, 400, 600], lm: 274 },
+    { id: "park-currumbin", group: "Theme parks, return from a Surfers hotel", kind: "park", park: "Currumbin Wildlife Sanctuary, Currumbin", label: "Surfers hotel ⇄ Currumbin Wildlife Sanctuary, return", p: [195, 240, 310, 410, 580], lm: 274 },
     { id: "gc-charter-2h", group: "Gold Coast charters", kind: "charter", hours: 2, label: "Gold Coast charter or dinner, 2 hours", p: [170, 200, 220, 250, 360] },
     { id: "gc-charter-4h", group: "Gold Coast charters", kind: "charter", hours: 4, label: "Gold Coast charter, 4 hours", p: [340, 400, 440, 500, 650] },
     { id: "gc-charter-8h", group: "Gold Coast charters", kind: "charter", hours: 8, label: "Gold Coast charter, 8 hours", p: [680, 800, 880, 1200, 960] },
@@ -86,7 +91,10 @@ module.exports = function rateCard(opts) {
   /* "Fleet, capacity & hourly rates": by the hour, for any other hire */
   const HOURLY = [85, 100, 110, 125, 135];
 
-  const base = (p, vehicle) => { const v = VEH[vehicle]; return v && p[v[0]] != null ? Math.round(p[v[0]] * v[1] / 100) : null; };
+  const base = (p, vehicle, item) => {
+    if (vehicle === "Luxury Minivan" && item && item.lm != null) return item.lm;
+    const v = VEH[vehicle]; return v && p[v[0]] != null ? Math.round(p[v[0]] * v[1] / 100) : null;
+  };
   function surchargeOf(date, time, night) {
     let pct = 0; const notes = [];
     if (/^\d{4}-\d{2}-\d{2}$/.test(String(date || "")) && FESTIVE_DAYS.indexOf(String(date).slice(5)) !== -1) { pct += FESTIVE; notes.push("festive +25%"); }
@@ -113,17 +121,17 @@ module.exports = function rateCard(opts) {
       if (!s) return { error: "That rate card service isn't on the card any more - choose another, or call us." };
       if (s.kind === "pkg") {
         if (q.dropoff && !inGroup("surfers", q.dropoff)) return { error: "That package ends at a Surfers Paradise, Main Beach or Broadbeach hotel - pick the hotel as the drop-off, or call us." };
-        return out(s.id, s.label, s.kind, 1, s.hours, (v) => { const b = base(s.p, v); return b == null ? null : [leg(b, q.date, q.time, true)]; }, { pickup: s.from });
+        return out(s.id, s.label, s.kind, 1, s.hours, (v) => { const b = base(s.p, v, s); return b == null ? null : [leg(b, q.date, q.time, true)]; }, { pickup: s.from });
       }
       if (s.kind === "park") {
         if (q.pickup && !inGroup("surfers", q.pickup)) return { error: "Theme park returns on the rate card start from a Surfers Paradise, Main Beach or Broadbeach hotel - pick the hotel as the pick-up, or call us." };
         /* one price for both legs: half on each (adding back to the card
            price exactly), each with its own surcharge */
-        return out(s.id, s.label, s.kind, 2, null, (v) => { const b = base(s.p, v); if (b == null) return null; const h = Math.floor(b / 2);
+        return out(s.id, s.label, s.kind, 2, null, (v) => { const b = base(s.p, v, s); if (b == null) return null; const h = Math.floor(b / 2);
           return [leg(h, q.date, q.time, true), leg(b - h, retDate || q.date, retTime || q.time, true)]; },
           { dropoff: s.park, needsReturn: true });
       }
-      return out(s.id, s.label, s.kind, 1, s.hours, (v) => { const b = base(s.p, v); return b == null ? null : [leg(b, q.date, q.time, false)]; }, { dropoff: "As directed" });
+      return out(s.id, s.label, s.kind, 1, s.hours, (v) => { const b = base(s.p, v, s); return b == null ? null : [leg(b, q.date, q.time, false)]; }, { dropoff: "As directed" });
     }
     if (q.hours) {
       return out("hourly", `By the hour at the card's hourly rate`, "hourly", 1, q.hours,
@@ -132,7 +140,7 @@ module.exports = function rateCard(opts) {
     const r = routeOf(q.pickup, q.dropoff);
     if (!r) return null;
     return out(r.id, r.label, q.isReturn ? "return" : "oneway", q.isReturn ? 2 : 1, null, (v) => {
-      const b = base(r.p, v); if (b == null) return null;
+      const b = base(r.p, v, r); if (b == null) return null;
       const legs = [leg(b, q.date, q.time, true)];
       if (q.isReturn) legs.push(leg(b, retDate || q.date, retTime || q.time, true));
       return legs;
@@ -182,15 +190,17 @@ module.exports = function rateCard(opts) {
     };
   }
 
-  /* What the agent page shows: the card itself, for the agency to read. */
+  /* What the agent page shows: the card itself, for the agency to read. The
+     Luxury Minivan gets its own column (its exact price), after People Mover. */
+  const show = (p, item) => [p[0], p[1], base(p, "Luxury Minivan", item), p[2], p[3], p[4]];
   function publicCard() {
     return {
       validTo: "2027-06-30", vehicles: VEHICLES, minibus: MINIBUS,
-      columns: ["Sedan / SUV", "People Mover", "Sprinter 10", "Sprinter 14", "21 seat"],
-      routes: ROUTES.map((r) => ({ id: r.id, label: r.label, p: r.p })),
-      services: SERVICES.map((s) => ({ id: s.id, group: s.group, kind: s.kind, label: s.label, hours: s.hours || null, from: s.from || null, park: s.park || null, p: s.p })),
-      hourly: HOURLY,
-      surcharges: ["25 & 26 December and 1 January +25%", "Luxury Sedan and Luxury Minivan +10%"],
+      columns: ["Sedan / SUV", "People Mover", "Luxury Minivan", "Sprinter 10", "Sprinter 14", "21 seat"],
+      routes: ROUTES.map((r) => ({ id: r.id, label: r.label, p: show(r.p, r) })),
+      services: SERVICES.map((s) => ({ id: s.id, group: s.group, kind: s.kind, label: s.label, hours: s.hours || null, from: s.from || null, park: s.park || null, p: show(s.p, s) })),
+      hourly: show(HOURLY, null),
+      surcharges: ["25 & 26 December and 1 January +25%", "Luxury Sedan +10% on the Sedan price"],
       cancel: ["Free 12 hours or more before pick-up", "50% within 12 hours", "100% within 6 hours or a no-show"],
     };
   }
