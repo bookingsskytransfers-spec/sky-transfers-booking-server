@@ -3796,22 +3796,78 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
     }
   });
 
+  /* Finding a booking by name or reference (14 Dec 2026). ?q= on the two
+     office lists below. The name is matched anywhere in it, any case; the
+     reference with spaces and dashes taken out of both sides, so
+     "st260115ab12", "ST-260115-AB12" and "AB12" all find ST-260115-AB12.
+     The query goes in as a parameter and is matched as plain text with
+     strpos(), not LIKE, so % _ and \ in it are ordinary characters: there
+     is no wildcard to escape, and "%" can never mean "everything". Under 2
+     characters is no search at all, so one stray letter never pulls back
+     every booking; over 60 is cut to 60.
+     Review fixes (14 Dec 2026): names are stored as typed, so a double space
+     or a non-breaking space in the saved name is squeezed to one space on the
+     database side too ("john smith" finds "John  Smith"); the reference is
+     only looked at from 3 characters, because every reference starts "ST"
+     and a date like "26", so "ST" alone would match every booking; dash-like
+     and invisible characters pasted from emails and PDFs (minus sign,
+     fullwidth hyphen, soft hyphen, zero-width space) are taken out too. */
+  const SEARCH_MAX = 60, SEARCH_CAP = 200, SEARCH_REF_MIN = 3;
+  const SEARCH_INVISIBLE = /[\u00ad\u200b-\u200d\u2060\ufeff]/g;
+  const SEARCH_REF_JUNK = /[\s\-\u00ad\u2010-\u2015\u2212\ufe58\ufe63\uff0d\u200b-\u200d\u2060\ufeff]+/g;
+  function searchOf(raw) {
+    if (typeof raw !== "string") return null;
+    const text = raw.replace(SEARCH_INVISIBLE, "").replace(/\s+/g, " ").trim().slice(0, SEARCH_MAX).trim();
+    if (!text) return null;
+    const ref = text.replace(SEARCH_REF_JUNK, "").toUpperCase();
+    return { q: text, tooShort: text.length < 2, name: text, ref: ref.length >= SEARCH_REF_MIN ? ref : null };
+  }
+  /* "has this in it": the name any case, with every run of spaces (tabs,
+     non-breaking and other Unicode spaces too) squeezed to one, as the query
+     is; a reference with its spaces, dashes and invisible characters out, as
+     the query is. Constant patterns only - the typed text is a parameter. */
+  const SQL_SPACES = "'[\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]+'";
+  const SQL_REF_JUNK = "'[-\\s\\u00a0\\u00ad\\u2010-\\u2015\\u2212\\ufe58\\ufe63\\uff0d\\u200b-\\u200d\\u2060\\ufeff]+'";
+  const nameHas = (col, p) => `strpos(lower(regexp_replace(COALESCE(${col}, ''), ${SQL_SPACES}, ' ', 'g')), lower(${p}::text)) > 0`;
+  const refHas = (col, p) => `strpos(upper(regexp_replace(COALESCE(${col}, ''), ${SQL_REF_JUNK}, '', 'g')), upper(${p}::text)) > 0`;
+  const SEARCH_SHORT = "Type at least 2 letters or numbers to search.";
+
   app.get("/admin/web-bookings", requireAdmin, async (req, res) => {
     try {
       const status = String(req.query.status || "").trim().toLowerCase();
       const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
       const filtered = WEB_STATUSES.includes(status);
-      const { rows } = await pool.query(
-        `SELECT *, to_char(pickup_date, 'YYYY-MM-DD') AS pickup_date_text,
+      const s = searchOf(req.query.q);
+      const search = s && !s.tooShort;
+      let sql = `SELECT *, to_char(pickup_date, 'YYYY-MM-DD') AS pickup_date_text,
                   to_char(return_date, 'YYYY-MM-DD') AS return_date_text
            FROM web_bookings ${filtered ? "WHERE status = $2" : ""}
-         ORDER BY created_at DESC LIMIT $1`,
-        filtered ? [limit, status] : [limit]);
+         ORDER BY created_at DESC LIMIT $1`;
+      let params = filtered ? [limit, status] : [limit];
+      if (search) {
+        /* every website booking, not just the ones the list has loaded; the
+           Show filter still applies; newest first, at most SEARCH_CAP */
+        params = [SEARCH_CAP + 1, s.name];
+        let where = "(" + nameHas("passenger_name", "$2");
+        if (s.ref) { params.push(s.ref); where += " OR " + refHas("ref", "$" + params.length); }
+        where += ")";
+        if (filtered) { params.push(status); where += ` AND status = $${params.length}`; }
+        sql = `SELECT *, to_char(pickup_date, 'YYYY-MM-DD') AS pickup_date_text,
+                  to_char(return_date, 'YYYY-MM-DD') AS return_date_text
+           FROM web_bookings WHERE ${where}
+         ORDER BY created_at DESC LIMIT $1`;
+      }
+      const { rows } = await pool.query(sql, params);
       const { rows: counts } = await pool.query(
         `SELECT status, COUNT(*)::int AS n, COALESCE(SUM(total_cents),0)::int AS cents
            FROM web_bookings GROUP BY status`);
       const summary = {};
       for (const c of counts) summary[c.status] = { count: c.n, total: c.cents / 100 };
+      if (search) {
+        const list = rows.slice(0, SEARCH_CAP).map(webRow);
+        return res.json({ bookings: list, summary, search: { q: s.q, count: list.length, capped: rows.length > SEARCH_CAP } });
+      }
+      if (s) return res.json({ bookings: rows.map(webRow), summary, search: { q: s.q, tooShort: true, count: 0, hint: SEARCH_SHORT } });
       res.json({ bookings: rows.map(webRow), summary });
     } catch (err) {
       console.error("admin web bookings:", err);
@@ -3822,6 +3878,36 @@ ${bankDetails.htmlRow(Math.round((r.total_cents || 0) / 100), r.ref) ? `<table r
   app.get("/admin/bookings", requireAdmin, async (req, res) => {
     try {
       const code = String(req.query.code || "").trim().toUpperCase();
+      const s = searchOf(req.query.q);
+      if (s) {
+        /* Find an agent booking (14 Dec 2026): every agent's bookings (or one
+           agent's, with ?code=), by passenger name, our reference or the
+           agency's own. Each row carries its agency, and the commission is
+           hidden row by row for agents this login does not look after,
+           exactly as the one-agent list does. */
+        if (s.tooShort) return res.json({ bookings: [], search: { q: s.q, tooShort: true, count: 0, hint: SEARCH_SHORT } });
+        const params = [SEARCH_CAP + 1, s.name];
+        let where = "(" + nameHas("b.passenger_name", "$2");
+        if (s.ref) {
+          params.push(s.ref);
+          where += " OR " + refHas("b.ref", "$" + params.length) + " OR " + refHas("b.client_ref", "$" + params.length);
+        }
+        where += ")";
+        if (code) { params.push(code); where += ` AND b.agent_code = $${params.length}`; }
+        const { rows: found } = await pool.query(
+          `SELECT b.*, a.name AS agent_name, a.keeper_uid AS agent_keeper
+             FROM agent_bookings b JOIN agents a ON a.code = b.agent_code
+            WHERE ${where} ORDER BY b.created_at DESC LIMIT $1`, params);
+        const capped = found.length > SEARCH_CAP;
+        let anyHidden = false;
+        const list = found.slice(0, SEARCH_CAP).map((r) => {
+          const b = bookingRow(r);
+          b.agentCode = r.agent_code; b.agentName = r.agent_name;
+          if (!seesMoney(req.staff, r.agent_keeper)) { b.commission = null; b.settled = null; b.moneyHidden = true; anyHidden = true; }
+          return b;
+        });
+        return res.json({ moneyHidden: anyHidden ? true : undefined, bookings: list, search: { q: s.q, count: list.length, capped } });
+      }
       const { rows } = await pool.query(
         `SELECT * FROM agent_bookings WHERE agent_code = $1 ORDER BY created_at DESC LIMIT 300`, [code]);
       const money_ = seesMoney(req.staff, await keeperOf(code));
