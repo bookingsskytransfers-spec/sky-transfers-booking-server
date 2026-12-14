@@ -27,6 +27,100 @@
  * the version and every old copy stops working. A driver sees their own
  * legs only, and never what the guest paid.
  */
+/* ---- the greet sign (15 Dec 2026, Aman: "when they go pick up the customer
+   they can click on greet sign and it automatically shows passenger name or
+   whatever passenger asked to display") ------------------------------------
+   The wording a guest asks for travels inside the booking's own notes, the
+   same way the child-seat and luggage lines do - no new booking columns. The
+   booking forms write exactly
+       Greet sign: "Mr & Mrs Bennett".
+   and this also reads the looser lines people type by hand ("Sign: ...",
+   "Name board: ..."). The office can override it per leg on the board
+   (ops_dispatch.sign_text). A driver's sign shows that, else the passenger's
+   name. */
+const SIGN_MAX = 50;
+/* No double quotes (they delimit the notes line), no control characters,
+   newlines or invisible direction marks; one space at a time; 50 at most. */
+function cleanSign(v, max) {
+  return String(v == null ? "" : v)
+    .replace(/["\u201C\u201D\u201E\u201F\u2033]/g, "")
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g, " ")
+    .replace(/\s+/g, " ").trim().slice(0, max || SIGN_MAX).trim();
+}
+/* A full stop that is not the end of a sentence: "Mr.", "Dr." ... */
+const SIGN_TITLE = /(?:^|[\s.])(?:mr|mrs|ms|mx|dr|prof|sr|jr|st|rev|hon|capt|sgt)$/i;
+/* ... or an initial: "J. Smith", "Mr J. Smith", "J. R. Smith", "John F. Kennedy" -
+   but not the "A" of "Group A. Two cars", which ends a sentence. */
+function signInitialAt(rest, i) {
+  const before = rest.slice(0, i);
+  const m = /(^|[\s.])([A-Za-z])$/.exec(before);
+  if (!m) return false;
+  if (m[1] === ".") return true;                                  /* "J.R." */
+  const prev = before.slice(0, before.length - 1).replace(/\s+$/, "");
+  if (!prev) return true;                                         /* the first word */
+  if (SIGN_TITLE.test(prev) || SIGN_TITLE.test(prev.replace(/\.$/, "")) || /(?:^|\s)[A-Za-z]\.?$/.test(prev)) return true;
+  /* otherwise only when what follows up to the next stop is all Name Words */
+  const seg = rest.slice(i + 1).split(/[.!?;]/)[0].trim();
+  return !!seg && seg.split(/\s+/).every((w) => /^[A-Z&]/.test(w));
+}
+/* A labelled value that answers a question rather than naming anyone:
+   "Name board: N/A", "Sign: none, I will call", "Meet and greet sign: yes
+   please", "Hold sign: no". These must never end up held up at arrivals. */
+const SIGN_ANSWER = /^(?:(?:yes|yeah|yep|yup|no|nope|not|none|nil|n\/a|tba|tbc|tbd)\b|(?:y|n|na|ok|okay|please|thanks|thank you|required|needed|unnecessary|optional|any|whatever)[\s.,!?;:)-]*$)/i;
+const signIsAnswer = (v) => SIGN_ANSWER.test(v) || !/[A-Za-z0-9\u00AA\u00B5\u00BA\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u1FFF\u2C00-\uD7FF\uF900-\uFDCF\uFE70-\uFEFC\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\uFF66-\uFFDC]/.test(v);
+/* a word just before a label that turns it into something else: "No sign:",
+   "must sign:", "without greet sign:" */
+const SIGN_NOT_BEFORE = /(?:^|[^A-Za-z])(?:no|not|without|never|must|don'?t)[ \t]*$/i;
+function signFromNotes(notes) {
+  const s = String(notes == null ? "" : notes);
+  if (!s) return "";
+  /* the booking forms' own line */
+  const exact = /Greet sign: "([^"\r\n]*)"/.exec(s);
+  if (exact) { const v = cleanSign(exact[1]); if (v) return v; }
+  /* hand-typed labels; "sign" only as a whole word followed by a colon, so
+     Signature, assign, design(ated) and signed never count */
+  const re = /(?:^|[^A-Za-z0-9])(greet(?:ing)?[ \t]+sign|name[ \t]+on[ \t]+(?:the[ \t]+)?(?:sign|board)|name[ \t]?board|sign)[ \t]*:[ \t]*([^\r\n]*)/gi;
+  let m;
+  while ((m = re.exec(s))) {
+    const at = m.index + m[0].length - m[2].length;
+    const labelAt = m.index + m[0].indexOf(m[1]);
+    const lead = s.slice(0, labelAt);
+    /* a bare "Sign:" only where a line, a sentence or a list item starts
+       ("TV sign: off", "Hold sign: no" are not sign wording) */
+    const bare = /^sign$/i.test(m[1]);
+    const okPlace = bare ? /(?:^|[\r\n;.!?,:(|*\u2022-])[ \t]*$/.test(lead) : !SIGN_NOT_BEFORE.test(lead);
+    let rest = m[2];
+    const q = /^["\u201C]([^"\u201D\r\n]*)["\u201D]/.exec(rest);
+    if (q) rest = q[1];
+    else {
+      rest = rest.split(";")[0];
+      /* up to the end of the sentence - but not at "Mr." or an initial */
+      const ends = /[.!?](?=\s|$)/g;
+      let e;
+      while ((e = ends.exec(rest))) {
+        if (rest[e.index] === "." && (SIGN_TITLE.test(rest.slice(0, e.index)) || signInitialAt(rest, e.index))) continue;
+        rest = rest.slice(0, e.index);
+        break;
+      }
+    }
+    const v = okPlace ? cleanSign(rest) : "";
+    if (v && !signIsAnswer(v)) return v;
+    /* nothing usable after that label: look on from its value for another one */
+    re.lastIndex = at;
+  }
+  return "";
+}
+/* The notes without the forms' sign line, where the sign is shown on its own. */
+function withoutSignLine(notes) {
+  const s = String(notes == null ? "" : notes);
+  const m = /(^|\s)Greet sign: "[^"\r\n]*"\.?(?=\s|$)/.exec(s);
+  if (!m) return s;
+  const before = s.slice(0, m.index + m[1].length).replace(/\s+$/, ""), after = s.slice(m.index + m[0].length).replace(/^\s+/, "");
+  return before && after ? before + " " + after : before || after;
+}
+/* "Mr Smith" and "mr  smith" are the same wording */
+const sameWords = (a, b) => cleanSign(a, 200).toLowerCase() === cleanSign(b, 200).toLowerCase();
+
 module.exports = function installOps(ctx) {
   const { app, pool, requireAdmin, VEHICLES, makeRef, mailer, BOOKINGS_EMAIL } = ctx;
   /* What a fleet vehicle or a board job can be: the website's classes plus the
@@ -185,6 +279,9 @@ module.exports = function installOps(ctx) {
       ALTER TABLE ops_dispatch ADD COLUMN IF NOT EXISTS arrive_lng NUMERIC(9,6);
       ALTER TABLE ops_dispatch ADD COLUMN IF NOT EXISTS arrive_acc INTEGER;
       ALTER TABLE ops_dispatch ADD COLUMN IF NOT EXISTS arrive_geo TEXT;
+      -- The office's own wording for the driver's greet sign on this leg
+      -- (15 Dec 2026). NULL = the booking's wording, else the guest's name.
+      ALTER TABLE ops_dispatch ADD COLUMN IF NOT EXISTS sign_text TEXT;
       CREATE INDEX IF NOT EXISTS ops_jobs_import_key ON ops_jobs (import_key);
       -- Road minutes between two addresses, for the clash warnings: looked
       -- up once per pair (Google Routes, no traffic) and kept, as roads
@@ -407,6 +504,12 @@ module.exports = function installOps(ctx) {
       l.arrival = d && d.arrive_geo ? { geo: d.arrive_geo,
         lat: d.arrive_lat != null ? Number(d.arrive_lat) : null, lng: d.arrive_lng != null ? Number(d.arrive_lng) : null,
         acc: d.arrive_acc != null ? d.arrive_acc : null } : null;
+      /* the greet sign: the office's wording for this leg, else what the
+         booking's notes ask for; "" = neither (the sign shows the name) */
+      const over = cleanSign(d && d.sign_text);
+      l.signBooking = signFromNotes(l.notes);
+      l.signOverride = !!over;
+      l.signText = over || l.signBooking || "";
     }
     return legs;
   }
@@ -696,6 +799,13 @@ module.exports = function installOps(ctx) {
       const r = await assignLeg({ ref: txt(b.ref, 40), leg: b.leg === "ret" ? "ret" : "out",
         driverId: b.driverId ? int(b.driverId, 1, 1e9, null) : null, vehicleId: b.vehicleId ? int(b.vehicleId, 1, 1e9, null) : null,
         payCents: b.driverPay === "" || b.driverPay == null ? null : cents(b.driverPay), note: txt(b.officeNote, 500) || null, auto: false });
+      /* The greet-sign wording, only when the page sends it ("" clears the
+         office's wording). Autopilot and older pages leave it as it was. */
+      if (Object.prototype.hasOwnProperty.call(b, "signText") && b.signText != null) {
+        const sign = cleanSign(typeof b.signText === "string" ? b.signText : "");
+        await pool.query(`UPDATE ops_dispatch SET sign_text = $3, updated_at = now() WHERE ref = $1 AND leg = $2`,
+          [txt(b.ref, 40), b.leg === "ret" ? "ret" : "out", sign || null]);
+      }
       res.json({ ok: true, status: r.status });
     } catch (err) {
       if (err && err.code) return res.status(err.code).json({ error: err.message });
@@ -781,15 +891,30 @@ module.exports = function installOps(ctx) {
     (l.stops || []).forEach((s, i) => bits.push(`stop ${i + 1}: ${s}`));
     if (l.flight) bits.push(`flight ${l.flight}`);
     bits.push(`${l.guest || "Guest"}${l.phone ? " " + l.phone : ""}, ${l.pax} pax`);
+    /* only wording the guest or the office asked for - not the name again */
+    if (l.signText && !sameWords(l.signText, l.guest)) bits.push(`Greet sign: ${l.signText}`);
     bits.push(v ? v.label : l.vehicleClass || "vehicle to confirm");
     if (l.childSeats) bits.push(`child seats: ${l.childSeats}`);
     if (l.trailer) bits.push("luggage trailer");
     if (l.address) bits.push(`address: ${l.address}`);
-    if (l.notes) bits.push(`guest notes: ${l.notes}`);
-    if (l.officeNote) bits.push(`office: ${l.officeNote}`);
-    if (l.driverPay != null) bits.push(`your pay $${l.driverPay}`);
+    /* the forms' sign line is said once, above - not again inside the notes */
+    const gNotes = withoutSignLine(l.notes);
+    const tail = [];
+    if (l.officeNote) tail.push(`office: ${l.officeNote}`);
+    if (l.driverPay != null) tail.push(`your pay $${l.driverPay}`);
+    /* The template's details are cut at 350. Long guest notes are shortened
+       to the room left, so the office note and the driver's pay at the end
+       always arrive whole (15 Dec 2026). Short jobs read exactly as before. */
+    const DETAILS = 350, NB = "guest notes: ";
+    let noteBit = gNotes ? NB + gNotes : "";
+    if (noteBit && one([...bits, noteBit, ...tail].join("; "), 1e6).length > DETAILS) {
+      const room = DETAILS - one([...bits, ...tail].join("; "), 1e6).length - 2 - NB.length - 1;
+      noteBit = room >= 12 ? NB + one(gNotes, 1e6).slice(0, room).trim() + "…" : "";
+    }
+    if (noteBit) bits.push(noteBit);
+    bits.push(...tail);
     return [l.ref + (l.isReturn ? (l.leg === "ret" ? " (return leg)" : " (outbound leg)") : ""), niceDay(l.date), l.time || "time to confirm",
-      one(l.from, 120), one(l.hours && (!l.to || l.to === "As directed") ? "as directed" : l.to, 120), one(bits.join("; "), 350), link];
+      one(l.from, 120), one(l.hours && (!l.to || l.to === "As directed") ? "as directed" : l.to, 120), one(bits.join("; "), DETAILS), link];
   }
   app.get("/ops/wa-status", requireAdmin, (req, res) => res.json({ connected: wa.enabled, template: "sky_driver_job" }));
   app.post("/ops/wa-driver", requireAdmin, async (req, res) => {
@@ -1019,6 +1144,10 @@ module.exports = function installOps(ctx) {
           pay: l.driverPay, status: l.status,
           /* the street address at each end of this leg, for the map links */
           puAddress: l.puAddress || "", doAddress: l.doAddress || "",
+          /* the greet sign: the wording asked for, else the passenger's
+             name; our brand on it only for our own website's guests - an
+             agency's or an account's guest never sees Sky Transfers on it */
+          sign: l.signText || cleanSign(l.guest, 80), signBrand: l.source === "web",
         })),
       });
     } catch (err) {
@@ -1101,3 +1230,7 @@ module.exports = function installOps(ctx) {
   catch (e) { console.error("Account view not mounted:", e.message); }
   return api;
 };
+/* the greet-sign rules, for the harness and any other module */
+module.exports.signFromNotes = signFromNotes;
+module.exports.cleanSign = cleanSign;
+module.exports.signIsAnswer = signIsAnswer;
