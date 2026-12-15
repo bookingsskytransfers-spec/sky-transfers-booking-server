@@ -68,15 +68,22 @@ function signInitialAt(rest, i) {
    please", "Hold sign: no". These must never end up held up at arrivals. */
 const SIGN_ANSWER = /^(?:(?:yes|yeah|yep|yup|no|nope|not|none|nil|n\/a|tba|tbc|tbd)\b|(?:y|n|na|ok|okay|please|thanks|thank you|required|needed|unnecessary|optional|any|whatever)[\s.,!?;:)-]*$)/i;
 const signIsAnswer = (v) => SIGN_ANSWER.test(v) || !/[A-Za-z0-9\u00AA\u00B5\u00BA\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u1FFF\u2C00-\uD7FF\uF900-\uFDCF\uFE70-\uFEFC\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\uFF66-\uFFDC]/.test(v);
+/* The sign box itself and the forms' own line are read more strictly: only
+   when the WHOLE value is an answer ("N/A", "none", "not needed", "-") is it
+   no wording, so real names that start like one - "Nil Patel", "No Min-jun",
+   "Yes Tours Group" - still go on the sign (15 Dec 2026). */
+const SIGN_BOX_ANSWER = /^[\s.,!?;:()-]*(?:(?:n\/a|yes|yeah|yep|yup|nope|none|nil|not|no|tba|tbc|tbd|okay|ok|please|thanks|thank|you|thx|required|needed|need|unnecessary|optional|any|whatever|sign|na|n|y)(?![A-Za-z0-9])[\s.,!?;:()-]*)+$/i;
+const signBoxIsAnswer = (v) => SIGN_BOX_ANSWER.test(v) || !/[A-Za-z0-9\u00AA\u00B5\u00BA\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u1FFF\u2C00-\uD7FF\uF900-\uFDCF\uFE70-\uFEFC\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\uFF66-\uFFDC]/.test(v);
 /* a word just before a label that turns it into something else: "No sign:",
    "must sign:", "without greet sign:" */
 const SIGN_NOT_BEFORE = /(?:^|[^A-Za-z])(?:no|not|without|never|must|don'?t)[ \t]*$/i;
 function signFromNotes(notes) {
   const s = String(notes == null ? "" : notes);
   if (!s) return "";
-  /* the booking forms' own line */
+  /* the booking forms' own line - an answer typed into the sign box itself
+     ("N/A", "none", "-") is no wording either (Aman, 15 Dec 2026) */
   const exact = /Greet sign: "([^"\r\n]*)"/.exec(s);
-  if (exact) { const v = cleanSign(exact[1]); if (v) return v; }
+  if (exact) { const v = cleanSign(exact[1]); if (v && !signBoxIsAnswer(v)) return v; }
   /* hand-typed labels; "sign" only as a whole word followed by a colon, so
      Signature, assign, design(ated) and signed never count */
   const re = /(?:^|[^A-Za-z0-9])(greet(?:ing)?[ \t]+sign|name[ \t]+on[ \t]+(?:the[ \t]+)?(?:sign|board)|name[ \t]?board|sign)[ \t]*:[ \t]*([^\r\n]*)/gi;
@@ -506,7 +513,7 @@ module.exports = function installOps(ctx) {
         acc: d.arrive_acc != null ? d.arrive_acc : null } : null;
       /* the greet sign: the office's wording for this leg, else what the
          booking's notes ask for; "" = neither (the sign shows the name) */
-      const over = cleanSign(d && d.sign_text);
+      const over0 = cleanSign(d && d.sign_text), over = over0 && !signBoxIsAnswer(over0) ? over0 : "";
       l.signBooking = signFromNotes(l.notes);
       l.signOverride = !!over;
       l.signText = over || l.signBooking || "";
@@ -804,7 +811,7 @@ module.exports = function installOps(ctx) {
       if (Object.prototype.hasOwnProperty.call(b, "signText") && b.signText != null) {
         const sign = cleanSign(typeof b.signText === "string" ? b.signText : "");
         await pool.query(`UPDATE ops_dispatch SET sign_text = $3, updated_at = now() WHERE ref = $1 AND leg = $2`,
-          [txt(b.ref, 40), b.leg === "ret" ? "ret" : "out", sign || null]);
+          [txt(b.ref, 40), b.leg === "ret" ? "ret" : "out", sign && !signBoxIsAnswer(sign) ? sign : null]);
       }
       res.json({ ok: true, status: r.status });
     } catch (err) {
@@ -1234,3 +1241,4 @@ module.exports = function installOps(ctx) {
 module.exports.signFromNotes = signFromNotes;
 module.exports.cleanSign = cleanSign;
 module.exports.signIsAnswer = signIsAnswer;
+module.exports.signBoxIsAnswer = signBoxIsAnswer;
